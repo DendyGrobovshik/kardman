@@ -28,8 +28,8 @@ A plugin is compiled twice:
 
 | File | Written by | Content |
 |---|---|---|
-| `RdmaKernelStubs_<package>.kt` | compiler plugin | kernel stubs, one file per kernel package |
-| `<File>_rdma.kt` | compiler plugin | the plugin's files with the few rewrites below |
+| `RdmaKernelStubs_<index>.kt` | compiler plugin | kernel stubs, one file per kernel package |
+| `<index>_<File>_rdma.kt` | compiler plugin | the plugin's files with the few rewrites below |
 | `RdmaRuntimeBridge.kt` | Gradle plugin | the guest bridge: `external object RDMA`, `rdmaRegisterComponent`, state factories, effect helpers, collection classifiers, prototype hooks, the recomposition tracer (`RDMA.installTracer`, [threads_and_performance.md](../guide/threads_and_performance.md#recomposition-tracer)) |
 | `plugin.json` | compiler plugin | the plugin contract: id, the kernel symbols it uses, the kernel version it was built against |
 
@@ -43,13 +43,13 @@ constructors, properties, methods, statics, enums, `suspend` calls — therefore
 
 ```kotlin
 // generated (simplified)
-@PublishedApi @JsName("RDMA") internal external object RdmaAbi
+@PublishedApi @JsName("RDMA_com_shop_catalog") internal external object RdmaAbi
 
 class Person private constructor(rdmaNoInstances: kotlin.Nothing) {
-    val name: String inline get() = asDynamic().getName().unsafeCast<String>()
+    val name: String inline get() = asDynamic().rdmaZget_name().unsafeCast<String>()
     inline fun greet(): String = asDynamic().greet().unsafeCast<String>()
 }
-inline fun Person(name: String, age: Int): Person = RdmaAbi.createPerson(name, age).unsafeCast<Person>()
+inline fun Person(name: String, age: Int): Person = RdmaAbi.rdmaZnew_Person(name, age).unsafeCast<Person>()
 ```
 
 - **Classes** have a single private constructor taking `Nothing`, so they cannot be
@@ -60,7 +60,7 @@ inline fun Person(name: String, age: Int): Person = RdmaAbi.createPerson(name, a
   (`HttpMethod.GET` → `"GET"`); not a `value class`, which would be boxed in generic
   positions (`List<HttpMethod>`, `MutableState<HttpMethod>`, lambda parameters).
 - **Widgets** are non-inline `@Composable` functions, so the Compose compiler handles them
-  as usual; the body calls `RdmaAbi.compose<Name>(…)`.
+  as usual; the body calls `RdmaAbi.rdmaZwidget_<Name>(…)`.
 - **`suspend`** stubs are `suspend inline` and use `suspendCancellableCoroutine` +
   `RDMA.registerContinuation`; cancellation calls `RDMA.cancelContinuation` when the host
   has it ([suspend.md](suspend.md)).
@@ -72,21 +72,24 @@ inline fun Person(name: String, age: Int): Person = RdmaAbi.createPerson(name, a
 
 ### Call form v1
 
-The call form is the contract between plugin bundles and hosts. Old plugins keep using
-it, so it changes only additively; an incompatible change would need a new toolchain
-generation ([toolchain_compatibility.md](../design/toolchain_compatibility.md)).
+The first release uses one global object per Kotlin package. In this table `pkg`
+stands for the generated global, for example `RDMA_com_shop_catalog`.
+`RdmaBridgeNames` encodes each package and synthetic operation. Ordinary function
+names stay short. Export names starting with the reserved prefix are escaped.
+The package object lives for the lifetime of the Hermes runtime. Modules and hotfixes
+write their own entries on that object. Shared runtime operations live on `RDMA`.
 
-| Kernel symbol | JS call form |
+| Kernel symbol | JS call form (examples) |
 |---|---|
-| constructor | `RDMA.create<Class>(args…)` |
-| plugin subclass of an `open` class | `RDMA.createWithOverrides('<Class>', [args…], { <method>: fn, … })` |
-| property get / set | `obj.get<Name>()` / `obj.set<Name>(v)` |
-| method | `obj.<name>(args…)` |
-| top-level function | `RDMA.<name>(args…)` |
-| `suspend` function / method | `RDMA._<name>Async(id, args…)` / `RDMA._<Class>_<m>Async(id, self, args…)`, `id` from `RDMA.registerContinuation` |
-| widget | `RDMA.compose<Name>(args…)` |
-| companion `val` | `RDMA.<class><Name>()` |
-| enum entry / `ordinal` / `valueOf` | name string / `RDMA.<enum>Ordinal(name)` / `RDMA.<enum>ValueOf(name)` |
+| constructor | `pkg.rdmaZnew_Person(args…)` |
+| plugin subclass of an open class | `RDMA.createWithOverrides('com.shop.catalog.Person', [args…], overrides)` |
+| property get / set | `obj.rdmaZget_age()` / `obj.rdmaZset_age(v)` |
+| method | `obj.greet(args…)` |
+| top-level function | `pkg.price(args…)` |
+| suspend function / method | `pkg.rdmaZasync_fetch(id, args…)` / `pkg.rdmaZasyncMethod_PersonZsfetch(id, self, args…)` |
+| widget | `pkg.rdmaZwidget_Panel(args…)` |
+| companion property | `pkg.rdmaZstatic_PersonZsDefault()` |
+| enum entry / ordinal / valueOf | entry name string / `pkg.rdmaZordinal_Mode(name)` / `pkg.rdmaZvalueOf_Mode(name)` |
 | lambda argument | id from `RDMA.registerBlock(fn, pluginId)` |
 | defaulted trailing argument | omitted / `undefined` |
 | state factories | `RDMA.mutableStateOf(v, desc)`, `RDMA.mutableStateListOf(…)`, `RDMA.mutableStateMapOf(…)` |
@@ -95,14 +98,14 @@ generation ([toolchain_compatibility.md](../design/toolchain_compatibility.md)).
 ## Rewrites of the original source
 
 The JVM pass records text edits against the original source (offsets in the file) and
-writes the edited file as `<File>_rdma.kt`. Only constructs that need information the JS
+writes the edited file as `<index>_<File>_rdma.kt`. Only constructs that need information the JS
 compilation does not have are rewritten:
 
 | Original | Rewritten to | Why |
 |---|---|---|
 | `mutableStateOf(x)` (also `mutableIntStateOf`, `mutableStateListOf`, `mutableStateMapOf`) | `rdmaMutableStateOf(x, typeDesc = "<desc>")` | the descriptor of the call's static type ([type_descriptors.md](type_descriptors.md)) |
 | `SideEffect` / `DisposableEffect` / `LaunchedEffect` / `rememberCoroutineScope` | `rdmaSideEffect` / `rdmaDisposableEffect` / `rdmaLaunchedEffect` / `rdmaRememberCoroutineScope` | effects are hosted by the kernel ([compose_protocol.md](compose_protocol.md#effects)) |
-| `class Cyborg(…) : Person(…) { override fun greet() = "hi" }` | declaration removed; each constructor call becomes `RDMA.createWithOverrides('Person', [...], { greet: function() { return "hi"; } })` | [subclassing_and_vtable.md](subclassing_and_vtable.md) |
+| `class Cyborg(…) : Person(…) { override fun greet() = "hi" }` | declaration removed; each constructor call becomes `RDMA.createWithOverrides('com.shop.catalog.Person', [...], { greet: function() { return "hi"; } })` | [subclassing_and_vtable.md](subclassing_and_vtable.md) |
 | a `when` over an `@RDMA` enum without `else` | `else -> throw NoWhenBranchMatchedException()` added | exhaustive against the real enum, not against the stub; a newer kernel may add entries |
 
 Subclass constructor calls are rewritten at the flush point, after every file has been

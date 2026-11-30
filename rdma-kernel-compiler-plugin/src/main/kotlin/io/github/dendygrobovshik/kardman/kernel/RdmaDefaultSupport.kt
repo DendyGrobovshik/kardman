@@ -15,6 +15,10 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.ParameterInfo
+import io.github.dendygrobovshik.kardman.types.RdmaParameterInfo
+import io.github.dendygrobovshik.kardman.types.RdmaType
+
 /**
  * Shared helpers for materializing Kotlin default-parameter expressions into the generated native
  * wrappers and the dynamic polyfill prologue.
@@ -33,6 +37,25 @@ object RdmaDefaultSupport {
 
     /** The raw, collision-free name of parameter [i] after renaming (`_p0`, `_p1`, …). */
     fun raw(i: Int): String = "_p$i"
+
+    // The JVM wrapper must accept the null placeholder for an omitted reference: Kotlin's
+    // parameter null-check would otherwise run before the wrapper can inspect its mask.
+    fun nullablePlaceholder(p: RdmaParameterInfo): Boolean =
+        p.hasDefault && !p.type.nullable && p.type.type !is RdmaType.Primitive && p.type.type !is RdmaType.UnitType
+
+    fun nullablePlaceholder(p: ParameterInfo): Boolean =
+        p.hasDefault && !p.nullable && p.type !in scalarJvmTypes
+
+    private val scalarJvmTypes = setOf("kotlin.String", "kotlin.Int", "kotlin.Boolean", "kotlin.Long", "kotlin.Double", "kotlin.Float")
+
+    fun jvmRawType(type: String, nullablePlaceholder: Boolean): String = when {
+        !nullablePlaceholder -> type
+        " -> " in type -> "($type)?"
+        else -> "$type?"
+    }
+
+    fun jvmValue(i: Int, nullablePlaceholder: Boolean): String =
+        if (nullablePlaceholder) "${raw(i)}!!" else raw(i)
 
     /**
      * Recovers default-parameter text from the source of a callable by locating [keyword] (e.g.

@@ -16,6 +16,7 @@
 #include <vector>
 #include "RdmaSignature.h"
 #include <jni.h>
+#include <mutex>
 #include <string>
 #include <android/log.h>
 #include <android/asset_manager.h>
@@ -34,21 +35,22 @@
 
 static JavaVM* g_jvm = nullptr;
 static AAssetManager* g_assetMgr = nullptr;
+static jobject g_assetManagerRef = nullptr;
+static std::once_flag g_runtimeStarted;
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_dendygrobovshik_kardman_runtime_RdmaBridge_nativeInit(JNIEnv* env, jclass, jobject assetManager) {
-    env->GetJavaVM(&g_jvm);
-    g_assetMgr = AAssetManager_fromJava(env, assetManager);
+    std::call_once(g_runtimeStarted, [env, assetManager] {
+        env->GetJavaVM(&g_jvm);
+        // AAssetManager remains valid while its Java owner is retained.
+        g_assetManagerRef = env->NewGlobalRef(assetManager);
+        g_assetMgr = AAssetManager_fromJava(env, g_assetManagerRef);
 
-    // 1) Populate every JNI cache on the UI thread (app-class FindClass requires
-    //    the app classloader, which is only available on Java-created threads).
-    facebook::rdma::initRdmaComposeJniCache(env);
-
-    // 2) Start the Hermes thread asynchronously. It creates the runtime + bridge
-    //    and then blocks servicing the queue.
-    facebook::rdma::rdmaStart(g_jvm);
-
-    LOGI("RDMA runtime starting (async)");
+        // FindClass for the app's JNI caches uses the calling UI thread's classloader.
+        facebook::rdma::initRdmaComposeJniCache(env);
+        facebook::rdma::rdmaStart(g_jvm);
+        LOGI("RDMA runtime starting (async)");
+    });
 }
 
 extern "C" JNIEXPORT void JNICALL

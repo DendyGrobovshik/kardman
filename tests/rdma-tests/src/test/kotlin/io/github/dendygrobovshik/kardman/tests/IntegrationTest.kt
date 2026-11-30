@@ -16,6 +16,7 @@
 package io.github.dendygrobovshik.kardman.tests
 
 import io.github.dendygrobovshik.kardman.kernel.CppGenerator
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.ConstructorInfo
 import io.github.dendygrobovshik.kardman.types.MethodInfo
 import io.github.dendygrobovshik.kardman.types.ParameterInfo
@@ -28,6 +29,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class IntegrationTest {
+
+    private fun id(name: String, pkg: String = "com.example.kernel") = RdmaBridgeNames.nativeId(pkg, name)
 
     private val personInfo = RdmaClassInfo(
         packageName = "com.example.kernel", className = "Person",
@@ -65,13 +68,13 @@ class IntegrationTest {
         val classes = listOf(personInfo, vampierInfo)
         val cppFiles = generateCpp(classes)
 
-        assertTrue("PersonProxy.cpp" in cppFiles)
-        assertTrue("VeryOldVampierProxy.cpp" in cppFiles)
+        assertTrue("RdmaProxy_0.cpp" in cppFiles)
+        assertTrue("RdmaProxy_1.cpp" in cppFiles)
         assertTrue("RdmaBridge.cpp" in cppFiles)
 
         val bridge = cppFiles["RdmaBridge.cpp"]!!
-        assertContains(bridge, "createPerson")
-        assertContains(bridge, "createVeryOldVampier")
+        assertContains(bridge, "${RdmaBridgeNames.factory("Person")}")
+        assertContains(bridge, "${RdmaBridgeNames.factory("VeryOldVampier")}")
     }
 
     @Test
@@ -79,7 +82,7 @@ class IntegrationTest {
         val classes = listOf(personInfo, vampierInfo)
         val cppFiles = generateCpp(classes)
 
-        val personCpp = cppFiles["PersonProxy.cpp"] ?: error("Person C++ not generated")
+        val personCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("Person C++ not generated")
         assertContains(personCpp, "std::static_pointer_cast<RdmaObjectNativeState>")
         assertContains(personCpp, "getNativeState")
         assertContains(personCpp, "getObject()")
@@ -91,8 +94,8 @@ class IntegrationTest {
         val classes = listOf(personInfo)
         val cppFiles = generateCpp(classes)
 
-        val personCpp = cppFiles["PersonProxy.cpp"] ?: error("Person C++ not generated")
-        assertContains(personCpp, "createPersonWrapper")
+        val personCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("Person C++ not generated")
+        assertContains(personCpp, "create${id("Person")}Wrapper")
         assertContains(personCpp, "NewGlobalRef")
         assertContains(personCpp, "setNativeState")
     }
@@ -102,11 +105,11 @@ class IntegrationTest {
         val classes = listOf(personInfo)
         val cppFiles = generateCpp(classes)
 
-        val personCpp = cppFiles["PersonProxy.cpp"] ?: error("Person C++ not generated")
-        assertContains(personCpp, "jsi::Object createPersonWrapper")
+        val personCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("Person C++ not generated")
+        assertContains(personCpp, "jsi::Object create${id("Person")}Wrapper")
         assertContains(personCpp, "setProperty(rt, \"toString\"")
-        assertContains(personCpp, "setProperty(rt, \"getName\"")
-        assertContains(personCpp, "setProperty(rt, \"getAge\"")
+        assertContains(personCpp, "setProperty(rt, \"${RdmaBridgeNames.getter("name")}\"")
+        assertContains(personCpp, "setProperty(rt, \"${RdmaBridgeNames.getter("age")}\"")
     }
 
     @Test
@@ -114,8 +117,8 @@ class IntegrationTest {
         val classes = listOf(personInfo, vampierInfo)
         val cppFiles = generateCpp(classes)
 
-        val personCpp = cppFiles["PersonProxy.cpp"] ?: error("Person C++ not generated")
-        assertContains(personCpp, "#include \"VeryOldVampierProxy.h\"")
+        val personCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("Person C++ not generated")
+        assertContains(personCpp, "#include \"RdmaProxy_1.h\"")
     }
 
     @Test
@@ -123,9 +126,9 @@ class IntegrationTest {
         val classes = listOf(personInfo)
         val cppFiles = generateCpp(classes)
 
-        val personCpp = cppFiles["PersonProxy.cpp"] ?: error("Person C++ not generated")
-        val wrapperDeclIdx = personCpp.indexOf("static jsi::Object createPersonWrapper")
-        val wrapperDefIdx = personCpp.indexOf("jsi::Object createPersonWrapper")
+        val personCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("Person C++ not generated")
+        val wrapperDeclIdx = personCpp.indexOf("static jsi::Object create${id("Person")}Wrapper")
+        val wrapperDefIdx = personCpp.indexOf("jsi::Object create${id("Person")}Wrapper")
         assertTrue(wrapperDeclIdx < wrapperDefIdx, "Forward declaration must appear before definition")
     }
 
@@ -164,10 +167,10 @@ class IntegrationTest {
 
         assertContains(bridgeCpp, "jsi::Value wrapUserObject")
         // Exact-class dispatch against the cached class refs — no Class.getName / string compare.
-        assertContains(bridgeCpp, "env->IsSameObject(objClass, g_rdmaCache.person_cache.clazz)")
-        assertContains(bridgeCpp, "result = createPersonWrapper(rt, jvm, env->NewGlobalRef(obj))")
-        assertContains(bridgeCpp, "env->IsSameObject(objClass, g_rdmaCache.veryoldvampier_cache.clazz)")
-        assertContains(bridgeCpp, "result = createVeryOldVampierWrapper(rt, jvm, env->NewGlobalRef(obj))")
+        assertContains(bridgeCpp, "env->IsSameObject(objClass, g_rdmaCache.${id("Person")}_cache.clazz)")
+        assertContains(bridgeCpp, "result = create${id("Person")}Wrapper(rt, jvm, env->NewGlobalRef(obj))")
+        assertContains(bridgeCpp, "env->IsSameObject(objClass, g_rdmaCache.${id("VeryOldVampier")}_cache.clazz)")
+        assertContains(bridgeCpp, "result = create${id("VeryOldVampier")}Wrapper(rt, jvm, env->NewGlobalRef(obj))")
         assertFalse(bridgeCpp.contains("FindClass(\"java/lang/Class\")"), "wrapUserObject must not look classes up by name")
     }
 
@@ -183,7 +186,7 @@ class IntegrationTest {
             ),
         )
         val cppFiles = generateCpp(listOf(holder, personInfo))
-        val holderCpp = cppFiles["HolderProxy.cpp"] ?: error("Holder C++ not generated")
+        val holderCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("Holder C++ not generated")
 
         assertContains(holderCpp, "createListHandle")
         assertContains(holderCpp, "getter_items")
@@ -201,7 +204,7 @@ class IntegrationTest {
             properties = emptyList(),
         )
         val cppFiles = generateCpp(listOf(wrapper, personInfo))
-        val wrapperCpp = cppFiles["WrapperProxy.cpp"] ?: error("Wrapper C++ not generated")
+        val wrapperCpp = cppFiles["RdmaProxy_1.cpp"] ?: error("Wrapper C++ not generated")
 
         assertContains(wrapperCpp, "materializeArray")
         assertContains(wrapperCpp, "arg_items")
@@ -219,7 +222,7 @@ class IntegrationTest {
             ),
         )
         val cppFiles = generateCpp(listOf(holder, personInfo))
-        val holderCpp = cppFiles["HeaderHolderProxy.cpp"] ?: error("HeaderHolder C++ not generated")
+        val holderCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("HeaderHolder C++ not generated")
 
         assertContains(holderCpp, "createMapHandle")
         assertContains(holderCpp, "getter_headers")
@@ -237,7 +240,7 @@ class IntegrationTest {
             properties = emptyList(),
         )
         val cppFiles = generateCpp(listOf(wrapper, personInfo))
-        val wrapperCpp = cppFiles["MapWrapperProxy.cpp"] ?: error("MapWrapper C++ not generated")
+        val wrapperCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("MapWrapper C++ not generated")
 
         assertContains(wrapperCpp, "materializeMap")
         assertContains(wrapperCpp, "arg_headers")

@@ -56,6 +56,9 @@ std::shared_ptr<jsi::Function> rdmaBlockGet(int64_t id);
 
 // The plugin that registered the block ("" when unknown).
 std::string rdmaBlockPluginId(int64_t id);
+int64_t rdmaBlockRegisterComponent(jsi::Runtime& rt, const jsi::Function& fn,
+                                   const std::string& owner, const std::string& name);
+std::string rdmaBlockComponentName(int64_t id);
 
 // Erases a block now (JS thread), regardless of holders.
 void rdmaBlockErase(int64_t id);

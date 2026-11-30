@@ -145,13 +145,17 @@ void rdmaCheckMapMutable(jsi::Runtime& rt, const jsi::Object& self);
 
 // Snapshot iteration (docs/design/runtime_rework.md §3.6): wraps an array of
 // already-converted elements into a Kotlin-compatible MutableIterator. `remover`
-// is called as `remover(owner, index, snapshot)` by `iterator.remove()`.
+// is called as `remover(owner, index, snapshot)` by `iterator.remove()`. A values
+// iterator takes the owning map and a flat [key, value, ...] snapshot.
 enum class RdmaIterKind : uint8_t { List, Keys, Values, Entries };
 jsi::Object rdmaSnapshotIterator(jsi::Runtime& rt, RdmaIterKind kind, const jsi::Object& owner, jsi::Array snapshot);
 
 // Turns a flat `[k0, v0, k1, v1, …]` snapshot into an array of Map.Entry-compatible
 // objects. `map` is the owning map proxy (`setValue` writes through its plain `set`).
 jsi::Array rdmaMakeEntries(jsi::Runtime& rt, const jsi::Object& map, const jsi::Array& flat);
+
+// Extracts key/value from a proxy entry or a Kotlin guest entry using the discovered getter names.
+bool rdmaEntryParts(jsi::Runtime& rt, const jsi::Value& x, jsi::Value& key, jsi::Value& value);
 
 // Structural equality fallback: the inherited Kotlin `equals` of the stdlib
 // prototype (used when the other side is not a native proxy). Returns false when the

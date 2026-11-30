@@ -137,6 +137,7 @@ step_2_run_and_assert() {
     wait_marker "$log" "STATE_NULL_AFTER: set"
     # Snapshot collections: mutations run through the kernel SnapshotStateList.
     wait_marker "$log" "STATE_SLIST: size=3 first=1"
+    wait_marker "$log" "STATE_SUBLIST: 2"
     # Long matrix P1-P7.
     wait_marker "$log" "STATE_LONG_P1: 2"
     wait_marker "$log" "STATE_LONG_P2: 9223372036854775807"

@@ -19,6 +19,8 @@ import io.github.dendygrobovshik.kardman.types.Changelog
 import io.github.dendygrobovshik.kardman.types.ChangelogChange
 import io.github.dendygrobovshik.kardman.types.ChangelogChangeKind
 import io.github.dendygrobovshik.kardman.types.ChangelogEntry
+import io.github.dendygrobovshik.kardman.types.PolyfillIndex
+import io.github.dendygrobovshik.kardman.types.PolyfillRef
 import io.github.dendygrobovshik.kardman.types.PluginRelease
 import io.github.dendygrobovshik.kardman.types.PluginState
 import io.github.dendygrobovshik.kardman.types.RdmaPluginContract
@@ -76,7 +78,7 @@ class RdmaStoreTest {
     }
 
     @Test
-    fun `resync refuses a broken plugin whose R polyfill was dropped`() {
+    fun `resync replaces a broken installation with a healthy release`() {
         val store = RdmaStore()
         store.setChangelog(
             Changelog(
@@ -97,11 +99,14 @@ class RdmaStoreTest {
         // now (2026-01-01) is > 90 days after removal (2025-01-02) and usage is 0 -> R dropped -> BROKEN.
         val response = store.resync(ResyncRequest("alice:counter", 1, 0, hostVersion = 10), now)
         assertEquals(PluginState.BROKEN, response.state)
-        assertEquals(ResyncStatus.REFUSED, response.status)
+        assertEquals(ResyncStatus.UPDATE, response.status)
+        assertEquals(2, response.targetVersion)
+        assertEquals(UpdateSeverity.MANDATORY, response.severity)
+        assertEquals(emptyList(), response.polyfills)
     }
 
     @Test
-    fun `resync keeps serving at-risk plugin while R is retained`() {
+    fun `the update from an at-risk installation takes the target dependencies`() {
         val store = RdmaStore()
         store.setChangelog(
             Changelog(
@@ -119,16 +124,84 @@ class RdmaStoreTest {
         store.registerRelease(release("alice:counter", 1, 0, listOf("a.old")))
         store.registerRelease(release("alice:counter", 2, 0, listOf("a.ok")))
         store.setPolyfillIndex(
-            io.github.dendygrobovshik.kardman.types.PolyfillIndex(
-                r = mapOf("user_alice" to mapOf("" to listOf(io.github.dendygrobovshik.kardman.types.PolyfillRef("r-hash", 2)))),
+            PolyfillIndex(
+                r = mapOf("user_alice" to mapOf("" to listOf(PolyfillRef("r-hash", 2, listOf("a.old"))))),
             ),
         )
 
-        // removal was recent -> R retained -> AT_RISK, serve the update with the R polyfill.
+        // The installed version is at risk. Its replacement stopped using the removed symbol.
         val response = store.resync(ResyncRequest("alice:counter", 1, 0, hostVersion = 10), now)
         assertEquals(PluginState.AT_RISK, response.state)
         assertEquals(UpdateSeverity.MANDATORY, response.severity)
         assertEquals(ResyncStatus.UPDATE, response.status)
-        assertEquals(listOf("r-hash"), response.polyfills)
+        assertEquals(emptyList(), response.polyfills)
+    }
+
+    @Test
+    fun `new and current installations both receive only the R that restores their symbols`() {
+        val store = RdmaStore(Changelog(h = 2, entries = listOf(
+            ChangelogEntry(1, now.toString(), "user_alice", listOf(
+                ChangelogChange("a.old", ChangelogChangeKind.ADD, "before"),
+                ChangelogChange("a.old.extra", ChangelogChangeKind.ADD, "before"),
+            )),
+            ChangelogEntry(2, now.toString(), "user_alice", listOf(
+                ChangelogChange("a.old", ChangelogChangeKind.REMOVE),
+                ChangelogChange("a.old.extra", ChangelogChangeKind.REMOVE),
+            )),
+        )))
+        val plugin = release("p", 1, 1, listOf("a.old"))
+        store.registerRelease(plugin)
+        val needed = PolyfillRef("needed", 2, listOf("a.old"))
+        val unrelated = PolyfillRef("unrelated", 2, listOf("a.old.extra"))
+        fun publish(refs: List<PolyfillRef>) {
+            store.setPolyfillIndex(PolyfillIndex(r = mapOf("user_alice" to mapOf("" to refs))))
+        }
+        publish(listOf(unrelated, needed))
+        for (version in 0..1) {
+            val r = store.resync(ResyncRequest("p", version, 1, hostVersion = 2), now)
+            assertEquals(if (version == 0) ResyncStatus.UPDATE else ResyncStatus.CURRENT, r.status)
+            assertEquals(listOf("needed"), r.polyfills)
+        }
+        val native = store.resync(ResyncRequest("p", 1, 1, hostVersion = 1), now)
+        assertEquals(ResyncStatus.CURRENT, native.status)
+        assertEquals(emptyList(), native.polyfills)
+        publish(listOf(unrelated))
+        assertEquals(ResyncStatus.UNAVAILABLE, store.resync(ResyncRequest("p", 0, 0, 2), now).status)
+        assertEquals(ResyncStatus.REFUSED, store.resync(ResyncRequest("p", 1, 1, 2), now).status)
+        // Another release in the same generation remains selectable.
+        store.registerRelease(release("p", 2, 1, listOf("a.old.extra")))
+        assertEquals(listOf("unrelated"), store.resync(ResyncRequest("p", 0, 0, 2), now).polyfills)
+    }
+
+    @Test
+    fun `host receives forward patches even without plugin releases and only for its H and G`() {
+        val store = RdmaStore(Changelog(h = 1, entries = listOf(
+            ChangelogEntry(1, now.toString(), "kernel", listOf(ChangelogChange("k.current", ChangelogChangeKind.ADD, "h1"))),
+            ChangelogEntry(3, now.toString(), "new-module", listOf(ChangelogChange("n.extra", ChangelogChangeKind.ADD, "h3"))),
+        )))
+        fun publish(hash: String) = store.setPolyfillIndex(PolyfillIndex(f = mapOf(
+            "kernel" to mapOf("1" to mapOf("g1" to PolyfillRef(hash, 4), "g2" to PolyfillRef("other-generation", 4))),
+            "catalog" to mapOf("2" to mapOf("g1" to PolyfillRef("other-host", 4))),
+            "new-module" to mapOf("1" to mapOf("g1" to PolyfillRef("new-module-f", 4))),
+        )))
+        val host = ResyncRequest(hostVersion = 1, hostGeneration = "g1")
+        publish("hotfix")
+        assertEquals(mapOf("kernel" to "hotfix"), store.resync(host).forward)
+        val unavailablePlugin = store.resync(host.copy(pluginId = "unknown"))
+        assertEquals(ResyncStatus.UNAVAILABLE, unavailablePlugin.status)
+        assertEquals(mapOf("kernel" to "hotfix"), unavailablePlugin.forward)
+        publish("native-reset")
+        assertEquals(mapOf("kernel" to "native-reset"), store.resync(host).forward)
+        assertEquals(emptyMap(), store.resync(host.copy(hostGeneration = "")).forward)
+        assertEquals(emptyMap(), store.resync(host.copy(hostModules = emptyList())).forward)
+        store.registerRelease(PluginRelease(RdmaPluginContract("p", 1, 3, "g1", 1,
+            listOf("new-module"), listOf("n.extra")), "p-bundle"))
+        val plugin = store.resync(host.copy(pluginId = "p", hostModules = listOf("kernel")))
+        assertEquals(mapOf("kernel" to "native-reset", "new-module" to "new-module-f"), plugin.forward)
+        assertEquals(listOf("new-module-f"), plugin.polyfills)
+        store.registerRelease(PluginRelease(RdmaPluginContract("needs-native", 1, 1, "g1", 1,
+            listOf("kernel"), listOf("k.current")), "native-plugin"))
+        val omitted = store.resync(host.copy(pluginId = "needs-native", hostModules = emptyList()))
+        assertEquals(ResyncStatus.UNAVAILABLE, omitted.status)
     }
 }

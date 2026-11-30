@@ -35,6 +35,8 @@ struct ListNativeState : public RdmaTaggedState {
     // the proxy then uses the state-backed prototype, whose operations register the
     // composition read first (docs/design/type_descriptors.md#state-semantics).
     bool stateBacked_ = false;
+    // Sublist.size can be cached. Subscribe to the root SnapshotStateList even for nested views.
+    std::shared_ptr<ListNativeState> compositionRoot_;
 
     ListNativeState(JavaVM* jvm, jobject globalRef, const std::string& elemType)
         : RdmaTaggedState(RdmaStateKind::List), jvm_(jvm), globalListRef_(globalRef), elementType_(elemType) {}

@@ -40,7 +40,7 @@ struct MapJni {
         keySet, values, entrySet;
     // java.util.Collection (views)
     jmethodID collToArray, collContains, collRemove, collContainsAll;
-    jmethodID toString, equals, hashCode;
+    jmethodID toString, equals, hashCode, snapshotEntries;
 };
 
 MapJni makeMapJni(JNIEnv* env) {
@@ -54,6 +54,7 @@ MapJni makeMapJni(JNIEnv* env) {
     j.linkedHashMapCtor = env->GetMethodID(lhm, "<init>", "()V");
     j.collectionsClass = (jclass)env->NewGlobalRef(collections);
     j.emptyMap = env->GetStaticMethodID(collections, "emptyMap", "()Ljava/util/Map;");
+    j.snapshotEntries = env->GetStaticMethodID(g_composeCache.composeHostClass, "snapshotMapEntries", "(Ljava/util/Map;)[Ljava/lang/Object;");
     j.size = env->GetMethodID(map, "size", "()I");
     j.get = env->GetMethodID(map, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
     j.put = env->GetMethodID(map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
@@ -205,25 +206,16 @@ jsi::Array jniArrayToJs(JNIEnv* env, jsi::Runtime& r, JavaVM* jvm, jobjectArray 
     return out;
 }
 
-// One snapshot of the map as `[k0, v0, k1, v1, …]`: two JNI calls for the whole map
-// (keySet and values iterate in the same order on an unmodified map).
-jsi::Array flatSnapshot(JNIEnv* env, jsi::Runtime& r, JavaVM* jvm, jobject mapRef, const std::string& keyType, const std::string& valueType) {
-    const MapJni& j = mapJni(env);
-    jobject keys = env->CallObjectMethod(mapRef, j.keySet);
-    checkAndThrowJs(env, r);
-    auto karr = (jobjectArray)env->CallObjectMethod(keys, j.collToArray);
-    checkAndThrowJs(env, r);
-    jobject values = env->CallObjectMethod(mapRef, j.values);
-    checkAndThrowJs(env, r);
-    auto varr = (jobjectArray)env->CallObjectMethod(values, j.collToArray);
-    checkAndThrowJs(env, r);
-    jsize n = karr ? env->GetArrayLength(karr) : 0;
-    jsize nv = varr ? env->GetArrayLength(varr) : 0;
-    if (nv < n) n = nv;
-    jsi::Array out(r, (size_t)n * 2);
+// One traversal on the JVM keeps a key together with its value even for map implementations
+// with independent keys and values views. Hermes iteration subsequently reads only the array.
+jsi::Array flatSnapshot(ViewCall& c, jsi::Runtime& r) {
+    auto flat = (jobjectArray)c.env->CallStaticObjectMethod(g_composeCache.composeHostClass, c.j.snapshotEntries, c.map());
+    checkAndThrowJs(c.env, r);
+    jsize n = c.env->GetArrayLength(flat);
+    jsi::Array out(r, n);
     for (jsize i = 0; i < n; i++) {
-        out.setValueAtIndex(r, (size_t)i * 2, rdmaJniToJsTyped(r, jvm, env->GetObjectArrayElement(karr, i), keyType));
-        out.setValueAtIndex(r, (size_t)i * 2 + 1, rdmaJniToJsTyped(r, jvm, env->GetObjectArrayElement(varr, i), valueType));
+        jobject element = c.env->GetObjectArrayElement(flat, i);
+        out.setValueAtIndex(r, i, rdmaJniToJsTyped(r, c.jvm(), element, i % 2 == 0 ? c.st->keyType_ : c.st->valueType_));
     }
     return out;
 }
@@ -367,20 +359,19 @@ std::vector<RdmaProtoMethod> viewMethods(MapViewNativeState::Mode mode) {
     }});
     m.push_back({"iterator", 0, [mode](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
         ViewCall c(r, t);
-        if (mode == MapViewNativeState::Entries) {
-            jsi::Array flat = flatSnapshot(c.env, r, c.jvm(), c.map(), c.st->keyType_, c.st->valueType_);
+        if (mode != MapViewNativeState::Keys) {
+            jsi::Array flat = flatSnapshot(c, r);
             // Entries write through the owning map: rebuild a map proxy over the same native map.
             auto mapState = std::make_shared<MapNativeState>(c.jvm(), c.env->NewGlobalRef(c.map()), c.st->keyType_, c.st->valueType_);
             mapState->stateBacked_ = c.st->stateBacked_;
             jsi::Object owner = rdmaNewProxy(r, c.st->stateBacked_ ? RdmaProtoKind::StateMap : RdmaProtoKind::Map, std::move(mapState));
+            if (mode == MapViewNativeState::Values) return rdmaSnapshotIterator(r, RdmaIterKind::Values, owner, std::move(flat));
             return rdmaSnapshotIterator(r, RdmaIterKind::Entries, c.self, rdmaMakeEntries(r, owner, flat));
         }
         jobject view = c.javaView(r);
         auto arr = (jobjectArray)c.env->CallObjectMethod(view, c.j.collToArray);
         checkAndThrowJs(c.env, r);
-        const std::string& desc = mode == MapViewNativeState::Keys ? c.st->keyType_ : c.st->valueType_;
-        return rdmaSnapshotIterator(r, mode == MapViewNativeState::Keys ? RdmaIterKind::Keys : RdmaIterKind::Values,
-            c.self, jniArrayToJs(c.env, r, c.jvm(), arr, desc));
+        return rdmaSnapshotIterator(r, RdmaIterKind::Keys, c.self, jniArrayToJs(c.env, r, c.jvm(), arr, c.st->keyType_));
     }});
     m.push_back({"contains", 1, [mode](jsi::Runtime& r, const jsi::Value& t, const jsi::Value* a, size_t n) -> jsi::Value {
         ViewCall c(r, t);
@@ -398,12 +389,8 @@ std::vector<RdmaProtoMethod> viewMethods(MapViewNativeState::Mode mode) {
             return jsi::Value(has == JNI_TRUE);
         }
         // Entry: present when the map maps its key to an equal value.
-        if (!x.isObject()) return jsi::Value(false);
-        jsi::Object e = x.getObject(r);
-        jsi::Value keyOf = e.getProperty(r, "$keyOf");
-        if (!keyOf.isObject()) return jsi::Value(false);
-        jsi::Value key = keyOf.getObject(r).getFunction(r).callWithThis(r, e, nullptr, 0);
-        jsi::Value value = e.getPropertyAsFunction(r, "$valueOf").callWithThis(r, e, nullptr, 0);
+        jsi::Value key, value;
+        if (!rdmaEntryParts(r, x, key, value)) return jsi::Value(false);
         jobject k = rdmaJsToJniTyped(c.env, r, c.jvm(), key, c.st->keyType_);
         jobject cur = c.env->CallObjectMethod(c.map(), c.j.get, k);
         checkAndThrowJs(c.env, r);
@@ -416,12 +403,8 @@ std::vector<RdmaProtoMethod> viewMethods(MapViewNativeState::Mode mode) {
         ViewCall c(r, t);
         jsi::Value x = n > 0 ? jsi::Value(r, a[0]) : jsi::Value::undefined();
         if (mode == MapViewNativeState::Entries) {
-            if (!x.isObject()) return jsi::Value(false);
-            jsi::Object e = x.getObject(r);
-            jsi::Value keyOf = e.getProperty(r, "$keyOf");
-            if (!keyOf.isObject()) return jsi::Value(false);
-            jsi::Value key = keyOf.getObject(r).getFunction(r).callWithThis(r, e, nullptr, 0);
-            jsi::Value value = e.getPropertyAsFunction(r, "$valueOf").callWithThis(r, e, nullptr, 0);
+            jsi::Value key, value;
+            if (!rdmaEntryParts(r, x, key, value)) return jsi::Value(false);
             jobject k = rdmaJsToJniTyped(c.env, r, c.jvm(), key, c.st->keyType_);
             jobject v = rdmaJsToJniTyped(c.env, r, c.jvm(), value, c.st->valueType_);
             jboolean removed = c.env->CallBooleanMethod(c.map(), c.j.removeKV, k, v);

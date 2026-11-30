@@ -60,11 +60,14 @@ class CAbiKotlinGenerator(
         val nullable: Boolean = false,
     )
 
+    private lateinit var names: CAbi.Names
+
     fun generate(classInfos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo> = emptyList()) {
         val plainFunctions = functions.filter { !it.composable }
+        names = CAbi.Names(moduleId, classInfos, plainFunctions, enums)
         // A module with only widgets (or nothing) still gets its bridge: the app aggregates every module.
         enumFqns = enums.map { it.qualifiedName }.toSet()
-        enumInfos = enums
+        extraRegistryKeys.clear()
 
         val registered = mutableListOf<String>()
         val out = output("RdmaCAbi$fileSuffix.kt", "RdmaCAbi$fileSuffix.kt").bufferedWriter()
@@ -114,7 +117,6 @@ private fun <T : Any> COpaquePointer.obj(): T = asStableRef<Any>().get() as T
     }
 
     private var enumFqns: Set<String> = emptySet()
-    private var enumInfos: List<RdmaEnumInfo> = emptyList()
     // Extra registry aliases (lookup key -> generated symbol), e.g. the
     // `rdma_enum_valueOf:<fqn>` keys the generic runtime resolves by descriptor.
     private val extraRegistryKeys = mutableListOf<Pair<String, String>>()
@@ -122,8 +124,6 @@ private fun <T : Any> COpaquePointer.obj(): T = asStableRef<Any>().get() as T
     private fun isEnumType(typeName: String): Boolean = typeName in enumFqns
 
     // --------------------------------------------------------------- helpers
-
-    private fun cName(name: String): String = CAbi.prefix(moduleId) + name
 
     private fun kotlinType(m: MemberType): String = when {
         m.isList -> if (m.nullable) "COpaquePointer?" else "COpaquePointer"
@@ -223,7 +223,7 @@ private fun <T : Any> COpaquePointer.obj(): T = asStableRef<Any>().get() as T
 
     private fun writeCtor(out: BufferedWriter, info: RdmaClassInfo, registered: MutableList<String>) {
         for (ctor in info.constructors) {
-            val name = cName(info.className + "_new")
+            val name = names.symbol("ctor", info.qualifiedName)
             val hasDefaults = ctor.parameters.any { it.hasDefault }
             val params = buildString {
                 append(ctor.parameters.mapIndexed { i, p -> "${RdmaDefaultSupport.raw(i)}: ${kotlinType(p.toMemberType())}" }.joinToString(", "))
@@ -272,7 +272,7 @@ $resolutions    return ${info.qualifiedName}($args).handle()
 
     private fun writeMethod(out: BufferedWriter, info: RdmaClassInfo, method: MethodInfo, registered: MutableList<String>) {
         val retM = MemberType(method.returnType, method.isList, method.listElementType, method.isMap, method.mapKeyType, method.mapValueType, method.nullableReturn)
-        val name = cName(info.className + "_" + method.name)
+        val name = names.symbol("method", info.qualifiedName, method.name)
         val hasDefaults = method.parameters.any { it.hasDefault }
         val params = buildList {
             add("handle: COpaquePointer")
@@ -309,7 +309,7 @@ $body}
     private fun writeProperty(out: BufferedWriter, info: RdmaClassInfo, prop: PropertyInfo, registered: MutableList<String>) {
         val m = MemberType(prop.type, prop.isList, prop.listElementType, prop.isMap, prop.mapKeyType, prop.mapValueType, prop.nullable)
         val call = "handle.obj<${info.qualifiedName}>().${prop.name}"
-        val getterName = cName(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })
+        val getterName = names.symbol("get", info.qualifiedName, prop.name)
         out.write("""
 fun $getterName(handle: COpaquePointer): ${kotlinReturnType(m)} {
     return rdmaCaptureError(${defaultForC(m)}) { ${toC(call, m)} }
@@ -317,7 +317,7 @@ fun $getterName(handle: COpaquePointer): ${kotlinReturnType(m)} {
 """)
         registered += getterName
         if (prop.isMutable) {
-            val setterName = cName(info.className + "_set" + prop.name.replaceFirstChar { it.uppercase() })
+            val setterName = names.symbol("set", info.qualifiedName, prop.name)
             // A lambda-typed property receives the plugin's block id and holds it as a Kotlin lambda.
             val lambda = lambdaDecl(prop.functionType, "value")
             val assigned = if (lambda == null) fromC("value", m) else if (prop.nullable) "value_fn" else "value_fn!!"
@@ -333,7 +333,7 @@ ${lambda ?: ""}    rdmaCaptureError(Unit) { handle.obj<${info.qualifiedName}>().
     private fun writeStatic(out: BufferedWriter, info: RdmaClassInfo, static: StaticInfo, registered: MutableList<String>) {
         val m = MemberType(static.type, nullable = static.nullable)
         val call = "${info.qualifiedName}.${static.name}"
-        val name = cName(info.className + "_get" + static.name.replaceFirstChar { it.uppercase() })
+        val name = names.symbol("static", info.qualifiedName, static.name)
         out.write("""
 fun $name(): ${kotlinReturnType(m)} {
     return rdmaCaptureError(${defaultForC(m)}) { ${toC(call, m)} }
@@ -343,7 +343,7 @@ fun $name(): ${kotlinReturnType(m)} {
     }
 
     private fun writeVtableSetter(out: BufferedWriter, info: RdmaClassInfo, registered: MutableList<String>) {
-        val name = cName(info.className + "_setVtable")
+        val name = names.symbol("vt", info.qualifiedName)
         out.write("""
 fun $name(handle: COpaquePointer, vtable: COpaquePointer) {
     io.github.dendygrobovshik.kardman.runtime.rdmaVtableSet(handle.obj<Any>(), vtable.toLong())
@@ -357,9 +357,9 @@ fun $name(handle: COpaquePointer, vtable: COpaquePointer) {
     private fun functionParamKotlinType(t: RdmaTypeRef): String = when (val ty = t.type) {
         is RdmaType.UnitType -> "Unit"
         is RdmaType.Primitive -> if (ty.fqn == "kotlin.String") "CPointer<ByteVar>?" else CAbi.forMemberType(ty.fqn).kotlinType
-        is RdmaType.Ref -> if (isEnumType(ty.fqn)) "CPointer<ByteVar>?" else "COpaquePointer"
-        is RdmaType.ListType -> "COpaquePointer"
-        is RdmaType.MapType -> "COpaquePointer"
+        is RdmaType.Ref -> if (isEnumType(ty.fqn)) "CPointer<ByteVar>?" else "COpaquePointer?"
+        is RdmaType.ListType -> "COpaquePointer?"
+        is RdmaType.MapType -> "COpaquePointer?"
         is RdmaType.FunctionType -> "Long"
     }
 
@@ -378,11 +378,11 @@ fun $name(handle: COpaquePointer, vtable: COpaquePointer) {
         is RdmaType.Ref -> when {
             isEnumType(ty.fqn) -> "${ty.fqn}.valueOf($raw?.toKString() ?: \"\")"
             p.type.nullable -> "$raw?.obj<${ty.fqn}>()"
-            else -> "$raw.obj<${ty.fqn}>()"
+            else -> "$raw!!.obj<${ty.fqn}>()"
         }
-        is RdmaType.ListType -> if (p.type.nullable) "$raw?.obj<List<${listElemKotlin(ty)}>>()" else "$raw.obj<List<${listElemKotlin(ty)}>>()"
-        is RdmaType.MapType -> if (p.type.nullable) "$raw?.obj<Map<${rdmaTypeKotlin(ty.key.type)}, ${rdmaTypeKotlin(ty.value.type)}>>()" else "$raw.obj<Map<${rdmaTypeKotlin(ty.key.type)}, ${rdmaTypeKotlin(ty.value.type)}>>()"
-        is RdmaType.FunctionType -> "${raw}_fn"
+        is RdmaType.ListType -> if (p.type.nullable) "$raw?.obj<List<${listElemKotlin(ty)}>>()" else "$raw!!.obj<List<${listElemKotlin(ty)}>>()"
+        is RdmaType.MapType -> if (p.type.nullable) "$raw?.obj<Map<${rdmaTypeKotlin(ty.key.type)}, ${rdmaTypeKotlin(ty.value.type)}>>()" else "$raw!!.obj<Map<${rdmaTypeKotlin(ty.key.type)}, ${rdmaTypeKotlin(ty.value.type)}>>()"
+        is RdmaType.FunctionType -> if (p.type.nullable) "${raw}_fn" else "${raw}_fn!!"
     }
 
     private fun functionReturnToC(t: RdmaTypeRef, expr: String): String = when (val ty = t.type) {
@@ -447,7 +447,7 @@ fun $name(handle: COpaquePointer, vtable: COpaquePointer) {
     }
 
     private fun writeFunction(out: BufferedWriter, fn: RdmaFunctionInfo, registered: MutableList<String>) {
-        val name = cName(fn.name)
+        val name = names.symbol("fn", fn.qualifiedName)
         val hasDefaults = fn.parameters.any { it.hasDefault }
         val params = buildString {
             append(fn.parameters.mapIndexed { i, p -> "${RdmaDefaultSupport.raw(i)}: ${functionParamKotlinType(p.type)}" }.joinToString(", "))
@@ -457,19 +457,9 @@ fun $name(handle: COpaquePointer, vtable: COpaquePointer) {
             }
         }
 
-        val lambdaDecls = StringBuilder()
-        fn.parameters.forEachIndexed { i, p ->
-            val ty = p.type.type as? RdmaType.FunctionType ?: return@forEachIndexed
-            val raw = RdmaDefaultSupport.raw(i)
-            val n = ty.parameters.size
-            val argNames = (0 until n).joinToString(", ") { "p$it" }
-            val argsArray = if (n == 0) "emptyArray<Any?>()"
-            else (0 until n).joinToString(", ", "arrayOf<Any?>(", ")") { "p$it" }
-            // The lambda holds the plugin block (runtime_rework §4) and carries its
-            // parameter descriptors (§4.5).
-            val descs = RdmaCallbackDescs.joined(ty.parameters)
-            lambdaDecls.append("    val ${raw}_fn: ${functionParamKotlinFnType(ty)} = ${blockLambda(ty, raw)}\n")
-        }
+        val lambdaDecls = fn.parameters.mapIndexedNotNull { i, p ->
+            lambdaDecl(p.type, RdmaDefaultSupport.raw(i))
+        }.joinToString("")
 
         val resolutions = StringBuilder()
         fn.parameters.forEachIndexed { i, p ->
@@ -500,26 +490,17 @@ $body}
     // -------------------------------------------------------------- suspend
 
     private fun writeSuspendFunction(out: BufferedWriter, fn: RdmaFunctionInfo, registered: MutableList<String>) {
-        val name = cName(fn.name + "Async")
+        val name = names.symbol("async", fn.qualifiedName)
         val hasDefaults = fn.parameters.any { it.hasDefault }
         val declParams = buildList {
             add("completionId: Long")
             fn.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${functionParamKotlinType(p.type)}") }
             if (hasDefaults) add("mask: Int")
         }
-        val lambdaDecls = StringBuilder()
-        fn.parameters.forEachIndexed { i, p ->
-            val ty = p.type.type as? RdmaType.FunctionType ?: return@forEachIndexed
-            val raw = RdmaDefaultSupport.raw(i)
-            val n = ty.parameters.size
-            val argNames = (0 until n).joinToString(", ") { "p$it" }
-            val argsArray = if (n == 0) "emptyArray<Any?>()"
-            else (0 until n).joinToString(", ", "arrayOf<Any?>(", ")") { "p$it" }
-            // The lambda holds the plugin block (runtime_rework §4) and carries its
-            // parameter descriptors (§4.5).
-            val descs = RdmaCallbackDescs.joined(ty.parameters)
-            lambdaDecls.append("        val ${raw}_fn: ${functionParamKotlinFnType(ty)} = ${blockLambda(ty, raw)}\n")
-        }
+        val lambdaDecls = fn.parameters.mapIndexedNotNull { i, p ->
+            lambdaDecl(p.type, RdmaDefaultSupport.raw(i))
+        }.joinToString("")
+
         val resolutions = StringBuilder()
         fn.parameters.forEachIndexed { i, p ->
             val converted = functionParamFromC(p, RdmaDefaultSupport.raw(i))
@@ -562,7 +543,7 @@ $conversions        val c: suspend () -> Any? = { $result }
 """
 
     private fun writeSuspendMethod(out: BufferedWriter, info: RdmaClassInfo, method: MethodInfo, registered: MutableList<String>) {
-        val name = cName(info.className + "_" + method.name + "Async")
+        val name = names.symbol("asyncMethod", info.qualifiedName, method.name)
         val hasDefaults = method.parameters.any { it.hasDefault }
         val declParams = buildList {
             add("completionId: Long")
@@ -603,9 +584,9 @@ $conversions        val c: suspend () -> Any? = { $result }
     private fun writeEnumMembers(out: BufferedWriter, enums: List<RdmaEnumInfo>, registered: MutableList<String>) {
         for (e in enums) {
             val fqn = e.qualifiedName
-            val ordinalName = cName(e.enumName + "_ordinal")
-            val valueOfName = cName(e.enumName + "_valueOf")
-            val valueOfHandleName = cName(e.enumName + "_valueOfHandle")
+            val ordinalName = names.symbol("ordinal", e.qualifiedName)
+            val valueOfName = names.symbol("valueOf", e.qualifiedName)
+            val valueOfHandleName = names.symbol("enumHandle", e.qualifiedName)
             out.write("""
 fun $ordinalName(entryName: CPointer<ByteVar>?): Int {
     return rdmaCaptureError(0) { $fqn.valueOf(entryName?.toKString() ?: "").ordinal }
@@ -627,8 +608,8 @@ fun $valueOfHandleName(entryName: CPointer<ByteVar>?): COpaquePointer? {
         }
     }
 
-    private fun writeTypeIdOf(out: BufferedWriter, infos: List<RdmaClassInfo>, registered: MutableList<String>) {        if (infos.isEmpty()) return
-        val name = cName("typeIdOf")
+    private fun writeTypeIdOf(out: BufferedWriter, infos: List<RdmaClassInfo>, registered: MutableList<String>) {
+        val name = CAbi.typeIdOf(moduleId)
         val branches = infos.mapIndexed { i, info ->
             "        is ${info.qualifiedName} -> $i"
         }.joinToString("\n")

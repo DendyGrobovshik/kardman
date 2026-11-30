@@ -17,6 +17,9 @@ package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaParameterSignature
+import io.github.dendygrobovshik.kardman.types.RdmaSignatureEntry
+import io.github.dendygrobovshik.kardman.types.RdmaSignaturesFile
+import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 
 /**
  * Release-time structural signature check for `@RDMA` callables.
@@ -39,23 +42,27 @@ object RdmaSignatureClassifier {
      * Only `@RDMA` boundary callables (which carry a non-null [RdmaDeclaration.signature]) are
      * considered; private helpers change freely.
      */
-    fun classify(oldSignatures: Map<String, List<RdmaParameterSignature>>, current: List<RdmaDeclaration>): Report {
+    fun classify(oldSignatures: RdmaSignaturesFile, current: List<RdmaDeclaration>): Report {
         val errors = mutableListOf<String>()
         for (decl in current) {
             if (!decl.isRdma) continue
             val newSig = decl.signature ?: continue
-            val oldSig = oldSignatures[decl.fqn] ?: continue // newly added symbol — nothing to compare
-            errors += classifyCallable(decl.fqn, oldSig, newSig)
+            val oldSig = oldSignatures.signatures[decl.fqn]
+            if (decl.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION || decl.kind == RdmaSymbolKind.CLASS_METHOD) {
+                val oldResult = oldSignatures.returnTypes[decl.fqn]
+                val result = decl.returnType
+                when {
+                    result == null -> errors += "${decl.fqn}: missing return type in kernel analysis; rebuild the kernel manifest"
+                    oldSig != null && oldResult == null -> errors += "${decl.fqn}: missing return type in the committed signature baseline; regenerate it from the previous release"
+                    oldResult != null && oldResult != result -> errors += "${decl.fqn}: return type changed from '$oldResult' to '$result' (incompatible change)"
+                }
+            }
+            if (oldSig != null) errors += classifyCallable(decl.fqn, oldSig, newSig.map(RdmaParameterSignature::toSignatureEntry))
         }
         return Report(errors)
     }
 
-    private fun classifyCallable(fqn: String, oldSigRaw: List<RdmaParameterSignature>, newSigRaw: List<RdmaParameterSignature>): List<String> {
-        // The committed baseline keeps only (name, type, hasDefault) — `RdmaSignatureEntry` —
-        // so the default-expression text is not part of the comparison: changing a default
-        // value is compatible (a MODIFY, handled by the hash diff).
-        val oldSig = oldSigRaw.map { it.copy(defaultValue = null) }
-        val newSig = newSigRaw.map { it.copy(defaultValue = null) }
+    private fun classifyCallable(fqn: String, oldSig: List<RdmaSignatureEntry>, newSig: List<RdmaSignatureEntry>): List<String> {
         // Identical: a body / default-value-only change (handled by the hash diff as MODIFY).
         if (oldSig == newSig) return emptyList()
         // Appending trailing *defaulted* parameters is compatible.
@@ -68,7 +75,7 @@ object RdmaSignatureClassifier {
         return listOf(diagnose(fqn, oldSig, newSig))
     }
 
-    private fun diagnose(fqn: String, oldSig: List<RdmaParameterSignature>, newSig: List<RdmaParameterSignature>): String {
+    private fun diagnose(fqn: String, oldSig: List<RdmaSignatureEntry>, newSig: List<RdmaSignatureEntry>): String {
         val common = minOf(oldSig.size, newSig.size)
         for (i in 0 until common) {
             val o = oldSig[i]

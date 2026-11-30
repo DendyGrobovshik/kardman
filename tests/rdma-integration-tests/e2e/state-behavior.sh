@@ -112,6 +112,7 @@ step_4_null() {
 step_5_snapshot_list() {
     step "5: snapshot list"
     wait_logcat "RdmaRuntime" "STATE_SLIST: size=3 first=1"
+    wait_logcat "RdmaRuntime" "STATE_SUBLIST: 2"
 }
 
 # 6) Long matrix P1-P7: literal -> arg -> echo, Long.MAX_VALUE round-trip, kernel

@@ -147,7 +147,7 @@ class RdmaAppGradlePlugin : Plugin<Project> {
         val hostKotlinDir = File(genDir, "host-kotlin")
         val generateHost = target.tasks.register("generateRdmaHost") { task ->
             task.doLast {
-                writeRdmaHostKt(File(hostKotlinDir, "RdmaHost.kt"), kernelRootPackage, versionsDirForHost, hostPublicKeys)
+                writeRdmaHostKt(File(hostKotlinDir, "RdmaHost.kt"), kernelRootPackage, versionsDirForHost, kernelModuleIds, hostPublicKeys)
             }
         }
 
@@ -635,7 +635,9 @@ class RdmaContractRunner : androidx.test.runner.AndroidJUnitRunner() {
         )
     }
 
-    private fun writeRdmaHostKt(file: File, kernelPackage: String, versionsDir: File, publicKeys: List<String>) {
+    private fun writeRdmaHostKt(
+        file: File, kernelPackage: String, versionsDir: File, moduleIds: List<String>, publicKeys: List<String>,
+    ) {
         val slurper = groovy.json.JsonSlurper()
         val h = File(versionsDir, "changelog.json").takeIf { it.isFile }
             ?.let { ((slurper.parseText(it.readText()) as Map<*, *>)["h"] as? Number)?.toInt() } ?: 0
@@ -659,6 +661,9 @@ object RdmaHost {
 
     /** The toolchain generation `G` this app was built with ("" when there are none). */
     const val GENERATION: String = "$g"
+
+    /** Kernel modules linked into the native host. */
+    val MODULES: List<String> = listOf(${moduleIds.distinct().sorted().joinToString { "\"$it\"" }})
 
     /** Trusted Ed25519 public keys for downloaded bundles (raw 32 bytes, base64). */
     val PUBLIC_KEYS: List<String> = listOf(${publicKeys.joinToString { "\"$it\"" }})

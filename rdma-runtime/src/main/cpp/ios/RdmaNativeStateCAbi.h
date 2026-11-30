@@ -242,6 +242,10 @@ inline bool rdma_mapRemoveValue(void* mapHandle, void* valueHandle) {
     if (__builtin_expect(fn == nullptr, 0)) fn = (bool (*)(void*, void*))rdma_lookupFunction("rdma_mapRemoveValue");
     return fn(mapHandle, valueHandle);
 }
+inline void* rdma_mapEntriesToList(void* mapHandle) {
+    static const auto fn = (void* (*)(void*))rdma_lookupFunction("rdma_mapEntriesToList");
+    return fn(mapHandle);
+}
 inline void* rdma_mapKeysToList(void* mapHandle) {
     static const auto fn = (void* (*)(void*))rdma_lookupFunction("rdma_mapKeysToList");
     return fn(mapHandle);
@@ -249,6 +253,10 @@ inline void* rdma_mapKeysToList(void* mapHandle) {
 inline void* rdma_mapValuesToList(void* mapHandle) {
     static const auto fn = (void* (*)(void*))rdma_lookupFunction("rdma_mapValuesToList");
     return fn(mapHandle);
+}
+inline bool rdma_mapContainsEntry(void* mapHandle, void* keyHandle, void* valueHandle) {
+    static const auto fn = (bool (*)(void*, void*, void*))rdma_lookupFunction("rdma_mapContainsEntry");
+    return fn(mapHandle, keyHandle, valueHandle);
 }
 inline bool rdma_mapRemoveKV(void* mapHandle, void* keyHandle, void* valueHandle) {
     static const auto fn = (bool (*)(void*, void*, void*))rdma_lookupFunction("rdma_mapRemoveKV");
@@ -307,6 +315,7 @@ struct ListStateCAbi : public RdmaTaggedState {
     void* handle;
     std::string elementType;
     bool stateBacked;
+    std::shared_ptr<ListStateCAbi> compositionRoot;
     ListStateCAbi(void* h, const std::string& elem, bool sb)
         : RdmaTaggedState(RdmaStateKind::List), handle(h), elementType(elem), stateBacked(sb) {}
     ~ListStateCAbi() override { if (handle) rdma_disposeStableRef(handle); }

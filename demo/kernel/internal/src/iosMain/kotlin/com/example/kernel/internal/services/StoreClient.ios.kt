@@ -20,7 +20,20 @@ package com.example.kernel.internal.services
 import io.github.dendygrobovshik.kardman.runtime.RdmaBridge
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -28,6 +41,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import platform.Foundation.NSData
+import platform.Foundation.NSFileManager
 import platform.Foundation.NSHTTPURLResponse
 import platform.Foundation.NSMutableURLRequest
 import platform.Foundation.NSURL
@@ -46,112 +60,135 @@ private val json = Json { ignoreUnknownKeys = true }
 private var storeBaseUrl = "http://localhost:8080"
 private var storeCacheDir = ""
 private var storeHostVersion = 1
+private var storeHostGeneration = ""
+private var storeHostModules: List<String>? = null
+private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+private val syncMutex = Mutex()
+private val activeForward = mutableMapOf<String, String>()
+private var restoredForward = false
+private fun forwardFile() = "${storeCacheDir}forward.json"
 
-internal actual fun installStoreImpl(baseUrl: String, cacheDir: String, hostVersion: Int) {
+internal actual fun installStoreImpl(
+    baseUrl: String, cacheDir: String, hostVersion: Int, hostGeneration: String, kernelModules: List<String>?,
+) {
     storeBaseUrl = baseUrl
     storeCacheDir = cacheDir.let { if (it.endsWith("/")) it else "$it/" }
     storeHostVersion = hostVersion
+    storeHostGeneration = hostGeneration
+    storeHostModules = kernelModules?.toList()
     mkdir(storeCacheDir, 0x1FFu.toUShort())
 }
 
 internal actual fun generateExecute(code: String, onDone: (String) -> Unit, onError: (String) -> Unit) {
-    val body = buildJsonObject { put("code", code) }.toString()
-    httpRequest("POST", "$storeBaseUrl/generate", body) { text, err ->
-        if (err != null) {
-            onError(err)
-            return@httpRequest
-        }
-        val obj = json.parseToJsonElement(text!!).jsonObject
-        val pluginId = obj["pluginId"]!!.jsonPrimitive.content
-        val version = obj["version"]!!.jsonPrimitive.int
-        resyncExecute(pluginId, (version - 1).coerceAtLeast(0), onDone, onError)
+    storeScope.launch {
+        runCatching {
+            val body = buildJsonObject { put("code", code) }.toString()
+            val generated = json.parseToJsonElement(request("generate", body).decodeToString()).jsonObject
+            val id = checkNotNull(generated["pluginId"]?.jsonPrimitive?.content)
+            val response = sync(id)
+            check(response["status"]?.jsonPrimitive?.content == "UPDATE") { "Generated plugin $id is unavailable" }
+            "updated $id -> v${response["targetVersion"]}"
+        }.fold(onDone) { onError(it.message ?: "generate failed") }
+    }
+}
+
+internal actual fun syncKernelExecute() {
+    storeScope.launch {
+        runCatching { sync() }.onFailure { println("Kernel re-sync: ${it.message}") }
     }
 }
 
 internal actual fun resyncExecute(pluginId: String, version: Int, onDone: (String) -> Unit, onError: (String) -> Unit) {
+    storeScope.launch {
+        runCatching {
+            val response = sync(pluginId, version)
+            val targetVersion = response["targetVersion"]?.jsonPrimitive?.int
+            when (response["status"]?.jsonPrimitive?.content) {
+                "UPDATE" -> "updated $pluginId -> v$targetVersion"
+                "CURRENT" -> "current $pluginId v$targetVersion"
+                "REFUSED" -> "refused $pluginId"
+                else -> "unavailable $pluginId"
+            }
+        }.fold(onDone) { onError(it.message ?: "resync failed") }
+    }
+}
+
+private suspend fun sync(pluginId: String? = null, version: Int = 0) = syncMutex.withLock {
+    if (!restoredForward) {
+        restoredForward = true
+        runCatching {
+            val saved = NSFileManager.defaultManager.contentsAtPath(forwardFile())?.toByteArray()?.decodeToString() ?: return@runCatching
+            val forward = decodeForward(saved, storeHostVersion, storeHostGeneration)
+            val files = forward.values.map { verifiedBundle(it, fromCache = true) }
+            applyVerified(files)
+            activeForward.putAll(forward)
+        }.onFailure { println("Cached kernel re-sync: ${it.message}") }
+    }
     val body = buildJsonObject {
-        put("pluginId", pluginId)
+        if (pluginId != null) put("pluginId", pluginId)
         put("version", version)
         put("builtAgainstKernel", storeHostVersion)
         put("hostVersion", storeHostVersion)
+        put("hostGeneration", storeHostGeneration)
+        storeHostModules?.let { put("hostModules", JsonArray(it.map(::JsonPrimitive))) }
     }.toString()
-    httpRequest("POST", "$storeBaseUrl/resync", body) { text, err ->
-        if (err != null) {
-            onError(err)
-            return@httpRequest
-        }
-        val obj = json.parseToJsonElement(text!!).jsonObject
-        val status = obj["status"]!!.jsonPrimitive.content
-        when (status) {
-            "UPDATE" -> {
-                // Polyfills first: the new plugin version may call the kernel symbols they add.
-                val keys = obj["polyfills"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty() +
-                    listOfNotNull(obj["bundleHash"]?.jsonPrimitive?.content)
-                downloadAndStage(keys) {
-                    // The user asked for this version (Generate), so this is the update point.
-                    RdmaBridge.applyUpdates()
-                    onDone("updated $pluginId -> v${obj["targetVersion"]}")
-                }
-            }
-            "CURRENT" -> onDone("current $pluginId v${obj["targetVersion"]}")
-            "UNAVAILABLE" -> onDone("unavailable $pluginId")
-            "REFUSED" -> onDone("refused $pluginId")
-            else -> onDone("$status $pluginId")
-        }
+    val response = json.parseToJsonElement(request("resync", body).decodeToString()).jsonObject
+    val forward = response["forward"]?.jsonObject.orEmpty().mapValues { it.value.jsonPrimitive.content }
+    val required = response["polyfills"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+    val pluginBundle = if (response["status"]?.jsonPrimitive?.content == "UPDATE")
+        checkNotNull(response["bundleHash"]?.jsonPrimitive?.content) else null
+    val files = updateKeys(forward, activeForward, required, pluginBundle).map { verifiedBundle(it) }
+    applyVerified(files)
+    if (forward.any { (module, hash) -> activeForward[module] != hash }) {
+        activeForward.putAll(forward)
+        val saved = encodeForward(storeHostVersion, storeHostGeneration, activeForward).encodeToByteArray()
+        if (!saved.toNSData().writeToFile(forwardFile(), atomically = true)) println("Could not save forward bundles")
+    }
+    response
+}
+
+private suspend fun applyVerified(files: List<String>) {
+    if (files.isNotEmpty()) {
+        files.forEach(RdmaBridge::stageUpdate)
+        RdmaBridge.applyUpdates()
+        withTimeout(10_000) { while (!RdmaBridge.nativeIsReady()) delay(16) }
     }
 }
 
-/**
- * Downloads bundles (plugins by hash, polyfills by key) into the cache one after another,
- * stages each for the next update point (`RdmaBridge.applyUpdates`), then calls [onDone].
- */
-private fun downloadAndStage(keys: List<String>, onDone: () -> Unit) {
-    val key = keys.firstOrNull() ?: return onDone()
-    val file = storeCacheDir + key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".hbc"
-    downloadRaw("$storeBaseUrl/bundle/$key") { bytes ->
-        // Bundles are content-addressed: the key is the hash (the demo has no signing keys).
-        if (bytes != null && RdmaBridge.verifyBundle(bytes, key, null, emptyList())) {
-            bytes.toNSData().writeToFile(file, atomically = true)
-            RdmaBridge.stageUpdate(file)
-        }
-        downloadAndStage(keys.drop(1), onDone)
-    }
+private suspend fun verifiedBundle(hash: String, fromCache: Boolean = false): String {
+    require(hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }) { "Invalid bundle hash: $hash" }
+    val path = "$storeCacheDir$hash.hbc"
+    val cached = NSFileManager.defaultManager.contentsAtPath(path)?.toByteArray()
+    if (cached != null && RdmaBridge.verifyBundle(cached, hash, null, emptyList())) return path
+    check(!fromCache) { "Missing or invalid cached bundle $hash" }
+    val bytes = request("bundle/$hash")
+    check(RdmaBridge.verifyBundle(bytes, hash, null, emptyList())) { "Invalid bundle $hash" }
+    check(bytes.toNSData().writeToFile(path, atomically = true)) { "Could not cache bundle $hash" }
+    return path
 }
 
-private fun downloadRaw(url: String, onDone: (ByteArray?) -> Unit) {
-    val nsUrl = NSURL(string = url)
-    if (nsUrl == null) {
-        onDone(null)
-        return
+private suspend fun request(path: String, body: String? = null): ByteArray = suspendCancellableCoroutine { result ->
+    val url = NSURL(string = "$storeBaseUrl/$path")
+    if (url == null) {
+        result.resumeWithException(IllegalArgumentException("Invalid URL: $path"))
+        return@suspendCancellableCoroutine
     }
-    val request = NSMutableURLRequest.requestWithURL(nsUrl)
-    request.setHTTPMethod("GET")
-    NSURLSession.sharedSession.dataTaskWithRequest(request) { data, _, error ->
-        if (error != null) onDone(null) else onDone(data?.toByteArray())
-    }.resume()
-}
-
-private fun httpRequest(method: String, url: String, body: String?, onDone: (String?, String?) -> Unit) {
-    val nsUrl = NSURL(string = url)
-    if (nsUrl == null) {
-        onDone(null, "bad url: $url")
-        return
-    }
-    val request = NSMutableURLRequest.requestWithURL(nsUrl)
-    request.setHTTPMethod(method)
-    request.setValue("application/json", forHTTPHeaderField = "Content-Type")
+    val request = NSMutableURLRequest.requestWithURL(url)
+    request.setHTTPMethod(if (body == null) "GET" else "POST")
     if (body != null) {
+        request.setValue("application/json", forHTTPHeaderField = "Content-Type")
         request.setHTTPBody(body.encodeToByteArray().toNSData())
     }
-    NSURLSession.sharedSession.dataTaskWithRequest(request) { data, response, error ->
-        if (error != null) {
-            onDone(null, error.localizedDescription)
-            return@dataTaskWithRequest
+    val task = NSURLSession.sharedSession.dataTaskWithRequest(request) { data, response, error ->
+        val code = (response as? NSHTTPURLResponse)?.statusCode?.toInt()
+        if (error == null && code != null && code in 200..299 && data != null) {
+            result.resume(data.toByteArray())
+        } else {
+            result.resumeWithException(IllegalStateException(error?.localizedDescription ?: "HTTP $code for $path"))
         }
-        val status = (response as? NSHTTPURLResponse)?.statusCode?.toInt() ?: 0
-        val text = data?.toByteArray()?.decodeToString().orEmpty()
-        if (status in 200..299) onDone(text, null) else onDone(null, "HTTP $status: $text")
-    }.resume()
+    }
+    result.invokeOnCancellation { task.cancel() }
+    task.resume()
 }
 
 private fun ByteArray.toNSData(): NSData =

@@ -22,6 +22,8 @@ import kotlinx.serialization.Serializable
 data class PolyfillRef(
     val hash: String,
     val version: Int,
+    /** Public symbols actually restored by this R bundle. */
+    val symbols: List<String> = emptyList(),
 )
 
 /**
@@ -63,4 +65,6 @@ data class ReleasePlan(
     val generations: List<String>,
     val f: List<ReleaseFPlan> = emptyList(),
     val rDir: String? = null,
+    val analysisHash: String = "",
+    val rSymbols: List<String> = emptyList(),
 )

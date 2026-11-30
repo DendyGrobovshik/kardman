@@ -32,11 +32,7 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 
-/**
- * The stubs are the plugin's typed view of the kernel; their bodies must be exactly
- * call form v1 (docs/design/runtime_rework.md §5.1) — that is what keeps a new plugin
- * running on an old host.
- */
+/** Checks the wire format emitted by Kotlin/JS plugin stubs. */
 class RdmaKernelStubGeneratorTest {
 
     private val string = RdmaTypeRef(RdmaType.Primitive("kotlin.String"))
@@ -49,7 +45,38 @@ class RdmaKernelStubGeneratorTest {
     private fun generate(manifest: RdmaManifest, registerComponent: String = "com.k.registerComponent"): Map<String, String> =
         RdmaKernelStubGenerator(listOf(manifest), "alice:counter", "com.p", registerComponent).generate()
 
-    private fun single(manifest: RdmaManifest): String = generate(manifest).getValue("RdmaKernelStubs_com_k.kt")
+    private fun single(manifest: RdmaManifest): String = generate(manifest).getValue("RdmaKernelStubs_0.kt")
+
+    @Test
+    fun `omitted and nullable callbacks reach the bridge without registering a block`() {
+        val callback = fn().copy(nullable = true)
+        val src = single(RdmaManifest(functions = listOf(
+            RdmaFunctionInfo("call", "com.k.call", "", false,
+                listOf(RdmaParameterInfo("action", callback, hasDefault = true)), unit),
+        )))
+        assertContains(src, "if (action === js(\"undefined\")) js(\"undefined\") else " +
+            "(if (action == null) null else RdmaHostAbi.registerBlock(action, \"alice:counter\"))")
+    }
+
+    @Test
+    fun `factories and package functions keep separate keys even when their old keys matched`() {
+        val packages = listOf("com.shop_a", "com.shop.a", "com.Shop.a")
+        val manifest = RdmaManifest(
+            classes = packages.map { pkg ->
+                RdmaClassInfo(pkg, "Person", "$pkg.Person", listOf(ConstructorInfo(emptyList())), emptyList(), emptyList())
+            },
+            functions = packages.map { pkg -> RdmaFunctionInfo("createPerson", "$pkg.createPerson", "", false, emptyList(), int) },
+        )
+        val files = generate(manifest, registerComponent = "")
+        assertEquals(3, files.size)
+        val jsGlobals = listOf("RDMA_com_shopZua", "RDMA_com_shop_a", "RDMA_com_Shop_a")
+        for ((pkg, global) in packages.zip(jsGlobals)) {
+            val source = files.values.single { "package $pkg\n" in it }
+            assertContains(source, "@JsName(\"$global\")")
+            assertContains(source, "RdmaAbi.rdmaZnew_Person()")
+            assertContains(source, "RdmaAbi.createPerson()")
+        }
+    }
 
     @Test
     fun `one file per kernel package with the RDMA external object`() {
@@ -61,10 +88,10 @@ class RdmaKernelStubGeneratorTest {
                 ),
             ),
         )
-        assertEquals(setOf("RdmaKernelStubs_com_k.kt", "RdmaKernelStubs_com_k_sub.kt"), files.keys)
-        val src = files.getValue("RdmaKernelStubs_com_k_sub.kt")
+        assertEquals(setOf("RdmaKernelStubs_0.kt", "RdmaKernelStubs_1.kt"), files.keys)
+        val src = files.getValue("RdmaKernelStubs_1.kt")
         assertContains(src, "package com.k.sub")
-        assertContains(src, "@JsName(\"RDMA\")\ninternal external object RdmaAbi {")
+        assertContains(src, "@JsName(\"RDMA_com_k_sub\")\ninternal external object RdmaAbi {")
         assertContains(src, "    fun b(): dynamic")
     }
 
@@ -93,7 +120,7 @@ class RdmaKernelStubGeneratorTest {
         assertContains(src, "    com.p.rdmaListKindInstalled\n")
         assertContains(
             src,
-            "return RdmaAbi.httpGet(url, RdmaAbi.registerBlock(onOk, \"alice:counter\"), retries)" +
+            "return RdmaAbi.httpGet(url, RdmaHostAbi.registerBlock(onOk, \"alice:counter\"), retries)" +
                 ".unsafeCast<kotlin.collections.List<kotlin.Int>>()",
         )
     }
@@ -120,9 +147,9 @@ class RdmaKernelStubGeneratorTest {
         assertFalse(src.contains("inline fun Panel"))
         assertContains(
             src,
-            "RdmaAbi.composePanel(title, (if (actions === js(\"undefined\")) js(\"undefined\") else " +
-                "actions.map { RdmaAbi.registerBlock(it, \"alice:counter\") }), " +
-                "RdmaAbi.registerBlock(content, \"alice:counter\"))",
+            "RdmaAbi.rdmaZwidget_Panel(title, (if (actions === js(\"undefined\")) js(\"undefined\") else " +
+                "actions.map { RdmaHostAbi.registerBlock(it, \"alice:counter\") }), " +
+                "RdmaHostAbi.registerBlock(content, \"alice:counter\"))",
         )
     }
 
@@ -137,7 +164,7 @@ class RdmaKernelStubGeneratorTest {
         )
         assertContains(src, "suspend inline fun computeSum(a: kotlin.Int): kotlin.Int = suspendCancellableCoroutine { rdmaCont ->")
         assertContains(src, "{ rdmaValue: dynamic -> rdmaCont.resume(rdmaValue.unsafeCast<kotlin.Int>()) },")
-        assertContains(src, "RdmaAbi._computeSumAsync(rdmaId, a)")
+        assertContains(src, "RdmaAbi.rdmaZasync_computeSum(rdmaId, a)")
     }
 
     @Test
@@ -164,18 +191,18 @@ class RdmaKernelStubGeneratorTest {
             ),
         )
         assertContains(src, "class Person private constructor(rdmaNoInstances: kotlin.Nothing) {")
-        assertContains(src, "    var status: kotlin.String?\n        inline get() = asDynamic().getStatus().unsafeCast<kotlin.String?>()")
-        assertContains(src, "asDynamic().setStatus(value)")
+        assertContains(src, "    var status: kotlin.String?\n        inline get() = asDynamic().rdmaZget_status().unsafeCast<kotlin.String?>()")
+        assertContains(src, "asDynamic().rdmaZset_status(value)")
         assertContains(src, "inline fun greet(): kotlin.String = asDynamic().greet().unsafeCast<kotlin.String>()")
         assertContains(src, "inline fun fight(other: com.k.Person) {\n        asDynamic().fight(other)")
         assertContains(src, "inline fun friends(): kotlin.collections.List<com.k.Person> = asDynamic().friends()")
-        assertContains(src, "RdmaAbi._Person_fetchAsync(rdmaId, this, id)")
+        assertContains(src, "RdmaAbi.rdmaZasyncMethod_PersonZsfetch(rdmaId, this, id)")
         assertFalse(src.contains("fun toString"))
-        assertContains(src, "        val Default: com.k.Person\n            inline get() = RdmaAbi.personDefault().unsafeCast<com.k.Person>()")
+        assertContains(src, "        val Default: com.k.Person\n            inline get() = RdmaAbi.rdmaZstatic_PersonZsDefault().unsafeCast<com.k.Person>()")
         assertContains(
             src,
             "inline fun Person(name: kotlin.String, age: kotlin.Int = js(\"undefined\")): Person =\n" +
-                "    RdmaAbi.createPerson(name, age).unsafeCast<Person>()",
+                "    RdmaAbi.rdmaZnew_Person(name, age).unsafeCast<Person>()",
         )
     }
 
@@ -221,9 +248,9 @@ class RdmaKernelStubGeneratorTest {
             ),
         )
         assertContains(src, "inline fun Ticker(noinline onTick: ((kotlin.Int) -> kotlin.Unit)): Ticker =")
-        assertContains(src, "RdmaAbi.createTicker(RdmaAbi.registerBlock(onTick, \"alice:counter\"))")
+        assertContains(src, "RdmaAbi.rdmaZnew_Ticker(RdmaHostAbi.registerBlock(onTick, \"alice:counter\"))")
         assertContains(src, "inline fun each(noinline action: ((kotlin.String) -> kotlin.Unit)) {")
-        assertContains(src, "asDynamic().each(RdmaAbi.registerBlock(action, \"alice:counter\"))")
+        assertContains(src, "asDynamic().each(RdmaHostAbi.registerBlock(action, \"alice:counter\"))")
     }
 
     @Test
@@ -242,8 +269,8 @@ class RdmaKernelStubGeneratorTest {
             ),
         )
         assertContains(src, "var format: ((kotlin.Int) -> kotlin.String)")
-        assertContains(src, "inline get() = asDynamic().getFormat().unsafeCast<((kotlin.Int) -> kotlin.String)>()")
-        assertContains(src, "asDynamic().setFormat(RdmaAbi.registerBlock(value, \"alice:counter\"))")
+        assertContains(src, "inline get() = asDynamic().rdmaZget_format().unsafeCast<((kotlin.Int) -> kotlin.String)>()")
+        assertContains(src, "asDynamic().rdmaZset_format(RdmaHostAbi.registerBlock(value, \"alice:counter\"))")
         assertContains(src, "inline fun adder(): ((kotlin.Int) -> kotlin.Int) = asDynamic().adder().unsafeCast<((kotlin.Int) -> kotlin.Int)>()")
     }
 
@@ -255,9 +282,9 @@ class RdmaKernelStubGeneratorTest {
         assertContains(src, "class HttpMethod private constructor(rdmaNoInstances: kotlin.Nothing) {")
         assertFalse(src.contains("value class"))
         assertContains(src, "inline val name: kotlin.String get() = this.unsafeCast<kotlin.String>()")
-        assertContains(src, "RdmaAbi.httpMethodOrdinal(this)")
+        assertContains(src, "RdmaAbi.rdmaZordinal_HttpMethod(this)")
         assertContains(src, "inline val GET: HttpMethod get() = \"GET\".unsafeCast<HttpMethod>()")
-        assertContains(src, "RdmaAbi.httpMethodValueOf(name).unsafeCast<HttpMethod>()")
+        assertContains(src, "RdmaAbi.rdmaZvalueOf_HttpMethod(name).unsafeCast<HttpMethod>()")
     }
 
     @Test

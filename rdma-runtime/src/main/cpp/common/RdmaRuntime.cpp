@@ -231,19 +231,20 @@ void initRdmaRuntime(facebook::rdma::HostContext ctx) {
     LOGI("RDMA runtime initialized with bridge");
 }
 
-void evalJavaScript(const std::string& code) {
-    evalJavaScript(std::make_shared<facebook::jsi::StringBuffer>(code), "<eval>");
+bool evalJavaScript(const std::string& code) {
+    return evalJavaScript(std::make_shared<facebook::jsi::StringBuffer>(code), "<eval>");
 }
 
-void evalJavaScript(const std::shared_ptr<const facebook::jsi::Buffer>& buffer, const std::string& sourceURL) {
+bool evalJavaScript(const std::shared_ptr<const facebook::jsi::Buffer>& buffer, const std::string& sourceURL) {
     if (!g_runtime) {
         LOGW("evalJavaScript: runtime not initialized");
-        return;
+        return false;
     }
 
     try {
         auto prepared = g_runtime->prepareJavaScript(buffer, sourceURL);
         g_runtime->evaluatePreparedJavaScript(prepared);
+        return true;
     } catch (const facebook::jsi::JSError& e) {
         facebook::rdma::RdmaExceptionInfo info = facebook::rdma::fromJSError(*g_runtime, e);
         LOGW("Bundle load error: %s\n%s", info.message.c_str(), info.stack.c_str());
@@ -255,4 +256,5 @@ void evalJavaScript(const std::shared_ptr<const facebook::jsi::Buffer>& buffer, 
         LOGW("Bundle load exception: %s", e.what());
         rdmaSetEvalError(info);
     }
+    return false;
 }

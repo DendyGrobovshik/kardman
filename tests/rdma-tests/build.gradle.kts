@@ -17,6 +17,8 @@ plugins {
     alias(libs.plugins.kotlinJvm)
 }
 
+val polyfillTestStdlib by configurations.creating
+
 dependencies {
     implementation(project(":rdma-kernel-compiler-plugin"))
     implementation(project(":rdma-types"))
@@ -24,4 +26,10 @@ dependencies {
     testImplementation(libs.kotlin.test)
     testImplementation(libs.kotlin.testJunit)
     testImplementation(libs.junit)
+    polyfillTestStdlib("org.jetbrains.kotlin:kotlin-stdlib-js:${libs.versions.kotlin.get()}@klib")
+}
+
+tasks.test {
+    inputs.files(polyfillTestStdlib)
+    systemProperty("rdma.test.jsStdlib", polyfillTestStdlib.singleFile.absolutePath)
 }

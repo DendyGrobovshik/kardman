@@ -26,6 +26,17 @@ import kotlin.jvm.functions.Function2
 import kotlin.jvm.functions.Function3
 
 object RdmaComposeHost {
+
+    /** Copy each key and value from the same entry in a single traversal for the JNI view iterator. */
+    @JvmStatic
+    fun snapshotMapEntries(map: Map<*, *>): Array<Any?> {
+        val flat = ArrayList<Any?>(map.size * 2)
+        for ((key, value) in map) {
+            flat.add(key)
+            flat.add(value)
+        }
+        return flat.toTypedArray()
+    }
     /**
      * Renders the plugin component [name] (`"<pluginId>/<component>"`) with [args], typed by
      * the component's declared parameters. Any number of call sites may render the same

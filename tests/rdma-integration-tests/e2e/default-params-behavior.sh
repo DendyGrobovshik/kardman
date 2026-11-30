@@ -63,6 +63,10 @@ step_1_build_and_launch() {
     "$ROOT_DIR/scripts/publish.sh"
     run_gradle :tests:stand:androidApp:assembleDebug
     adb install -r "$ROOT_DIR/tests/stand/androidApp/build/outputs/apk/debug/androidApp-debug.apk"
+    "$ROOT_DIR/third_party/bin/hermesc" -O -emit-binary -out "$IT_DIR/retained.hbc" \
+        "$ROOT_DIR/tests/rdma-integration-tests/fixtures/retained-defaults.js"
+    adb shell run-as "$APP_ID" mkdir -p files/rdma
+    adb shell -T run-as "$APP_ID" sh -c "'cat > files/rdma/retained-test.hbc'" < "$IT_DIR/retained.hbc"
     adb logcat -c
     adb shell am force-stop "$APP_ID"
     adb shell am start -n "$APP_ID/.MainActivity" >/dev/null
@@ -91,6 +95,12 @@ main() {
     step_1_build_and_launch
     step_2_defaults
     step_3_suspend_default
+    wait_logcat RdmaRuntime 'RETAINED_DEFAULTS: OK'
+    adb shell am force-stop "$APP_ID"
+    adb logcat -c
+    adb shell am start -n "$APP_ID/.MainActivity" --es rdmaScreen fixture:defaults/main >/dev/null
+    wait_logcat RdmaRuntime 'RETAINED_WIDGET: OK'
+    adb shell run-as "$APP_ID" rm -f files/rdma/retained-test.hbc
 
     echo
     echo "ALL DEFAULT-PARAMS STEPS PASSED"

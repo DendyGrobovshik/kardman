@@ -28,11 +28,16 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 private val json = Json { ignoreUnknownKeys = true }
-private val storeExecutor = Executors.newCachedThreadPool()
+private val storeExecutor = Executors.newSingleThreadExecutor()
 
 private var storeBaseUrl = "http://10.0.2.2:8080"
 private var storeCacheDir: File? = null
 private var storeHostVersion = 1
+private var storeHostGeneration = ""
+private var storeHostModules: List<String>? = null
+private val activeForward = mutableMapOf<String, String>()
+private var restoredForward = false
+private fun forwardFile() = File(checkNotNull(storeCacheDir), "forward.json")
 
 @Serializable
 private data class GenerateResponse(val pluginId: String, val version: Int)
@@ -41,10 +46,14 @@ private data class GenerateResponse(val pluginId: String, val version: Int)
  * Installs the demo store endpoint + bundle cache location + the host's native kernel
  * version (`h`). Called once by the host before any [generate]/[resync].
  */
-internal actual fun installStoreImpl(baseUrl: String, cacheDir: String, hostVersion: Int) {
+internal actual fun installStoreImpl(
+    baseUrl: String, cacheDir: String, hostVersion: Int, hostGeneration: String, kernelModules: List<String>?,
+) {
     storeBaseUrl = baseUrl
     storeCacheDir = File(cacheDir).apply { mkdirs() }
     storeHostVersion = hostVersion
+    storeHostGeneration = hostGeneration
+    storeHostModules = kernelModules?.toList()
 }
 
 internal actual fun generateExecute(code: String, onDone: (String) -> Unit, onError: (String) -> Unit) {
@@ -53,53 +62,91 @@ internal actual fun generateExecute(code: String, onDone: (String) -> Unit, onEr
             val body = "{\"code\":${json.encodeToString(code)}}"
             val text = http("POST", "$storeBaseUrl/generate", body)
             val resp = json.decodeFromString(GenerateResponse.serializer(), text)
-            val prev = (resp.version - 1).coerceAtLeast(0)
-            resyncExecute(resp.pluginId, prev, onDone, onError)
+            val bundle = sync(resp.pluginId, 0)
+            check(bundle.status == ResyncStatus.UPDATE) { "Generated plugin ${resp.pluginId} is unavailable" }
+            onDone("updated ${resp.pluginId} -> v${bundle.targetVersion}")
         } catch (e: Exception) {
             onError(e.message ?: "generate failed")
         }
     }
 }
 
+internal actual fun syncKernelExecute() {
+    storeExecutor.submit {
+        runCatching { sync() }.onFailure { android.util.Log.i("RDMA", "Kernel re-sync: ${it.message}") }
+    }
+}
+
 internal actual fun resyncExecute(pluginId: String, version: Int, onDone: (String) -> Unit, onError: (String) -> Unit) {
     storeExecutor.submit {
         try {
-            val request = ResyncRequest(pluginId, version, storeHostVersion, storeHostVersion)
-            val body = json.encodeToString(ResyncRequest.serializer(), request)
-            val resp = json.decodeFromString(ResyncResponse.serializer(), http("POST", "$storeBaseUrl/resync", body))
-            when (resp.status) {
-                ResyncStatus.UPDATE -> {
-                    // Polyfills first: the new plugin version may call the kernel symbols they add.
-                    resp.polyfills.forEach { key -> downloadAndStage(key) }
-                    resp.bundleHash?.let { hash -> downloadAndStage(hash) }
-                    // The user asked for this version (Generate), so this is the update point.
-                    RdmaBridge.applyUpdates()
-                    onDone("updated $pluginId -> v${resp.targetVersion}")
-                }
-                ResyncStatus.CURRENT -> onDone("current $pluginId v${resp.targetVersion}")
-                ResyncStatus.UNAVAILABLE -> onDone("unavailable $pluginId")
-                ResyncStatus.REFUSED -> onDone("refused $pluginId")
+            val resp = sync(pluginId, version)
+            val message = when (resp.status) {
+                ResyncStatus.UPDATE -> "updated $pluginId -> v${resp.targetVersion}"
+                ResyncStatus.CURRENT -> "current $pluginId v${resp.targetVersion}"
+                ResyncStatus.UNAVAILABLE -> "unavailable $pluginId"
+                ResyncStatus.REFUSED -> "refused $pluginId"
             }
+            onDone(message)
         } catch (e: Exception) {
             onError(e.message ?: "resync failed")
         }
     }
 }
 
-/**
- * Downloads a bundle (a plugin by hash or a polyfill by key) into the disk cache and stages it
- * for the next update point (`RdmaBridge.applyUpdates`).
- */
-private fun downloadAndStage(key: String) {
-    val dir = storeCacheDir ?: return
-    val file = File(dir, key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".hbc")
-    if (!file.isFile) {
-        val bytes = download("$storeBaseUrl/bundle/$key") ?: return
-        // Bundles are content-addressed: the key is the hash (the demo has no signing keys).
-        if (!RdmaBridge.verifyBundle(bytes, key, null, emptyList())) return
-        file.writeBytes(bytes)
+private fun sync(pluginId: String? = null, version: Int = 0): ResyncResponse {
+    if (!restoredForward) {
+        restoredForward = true
+        runCatching {
+            val saved = forwardFile().takeIf { it.isFile }?.readText() ?: return@runCatching
+            val forward = decodeForward(saved, storeHostVersion, storeHostGeneration)
+            val files = forward.values.map { verifiedBundle(it, fromCache = true) }
+            applyVerified(files)
+            activeForward.putAll(forward)
+        }.onFailure { android.util.Log.i("RDMA", "Cached kernel re-sync: ${it.message}") }
     }
-    RdmaBridge.stageUpdate(file.absolutePath)
+    val request = ResyncRequest(pluginId, version, storeHostVersion, storeHostVersion, storeHostGeneration, storeHostModules)
+    val body = json.encodeToString(ResyncRequest.serializer(), request)
+    val response = json.decodeFromString(ResyncResponse.serializer(), http("POST", "$storeBaseUrl/resync", body))
+    val pluginBundle = if (response.status == ResyncStatus.UPDATE) checkNotNull(response.bundleHash) else null
+    val files = updateKeys(response.forward, activeForward, response.polyfills, pluginBundle).map { verifiedBundle(it) }
+    applyVerified(files)
+    if (response.forward.any { (module, hash) -> activeForward[module] != hash }) {
+        activeForward.putAll(response.forward)
+        runCatching {
+            val target = forwardFile()
+            writeContent(target, encodeForward(storeHostVersion, storeHostGeneration, activeForward).encodeToByteArray())
+        }.onFailure { android.util.Log.i("RDMA", "Saving forward state: ${it.message}") }
+    }
+    return response
+}
+
+private fun applyVerified(files: List<File>) {
+    if (files.isNotEmpty()) {
+        files.forEach { RdmaBridge.stageUpdate(it.absolutePath) }
+        RdmaBridge.applyUpdates()
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+        while (!RdmaBridge.nativeIsReady()) {
+            check(System.nanoTime() < deadline) { "Timed out applying kernel or plugin bundles" }
+            Thread.sleep(16)
+        }
+    }
+}
+
+private fun verifiedBundle(hash: String, fromCache: Boolean = false): File {
+    require(hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }) { "Invalid bundle hash: $hash" }
+    val file = File(checkNotNull(storeCacheDir), "$hash.hbc")
+    if (file.isFile && RdmaBridge.verifyBundle(file.readBytes(), hash, null, emptyList())) return file
+    check(!fromCache) { "Missing or invalid cached bundle $hash" }
+    val bytes = checkNotNull(download("$storeBaseUrl/bundle/$hash")) { "Bundle $hash is unavailable" }
+    check(RdmaBridge.verifyBundle(bytes, hash, null, emptyList())) { "Invalid bundle $hash" }
+    writeContent(file, bytes)
+    return file
+}
+
+private fun writeContent(file: File, bytes: ByteArray) {
+    val temporary = File(file.parentFile, "${file.name}.tmp").apply { writeBytes(bytes) }
+    check(temporary.renameTo(file)) { "Could not replace ${file.name}" }
 }
 
 private fun download(url: String): ByteArray? {

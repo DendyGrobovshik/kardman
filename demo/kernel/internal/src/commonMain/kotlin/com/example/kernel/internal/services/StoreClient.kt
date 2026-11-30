@@ -16,6 +16,13 @@
 package com.example.kernel.internal.services
 
 import io.github.dendygrobovshik.kardman.RDMA
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 
 /**
  * Store-facing services for the demo. Both are `@RDMA` so they are reachable from a
@@ -24,8 +31,15 @@ import io.github.dendygrobovshik.kardman.RDMA
  * `StoreClient.ios.kt`), so the host/plugin never touches HTTP or the mmap cache.
  */
 @RDMA
-fun installStore(baseUrl: String, cacheDir: String, hostVersion: Int) {
-    installStoreImpl(baseUrl, cacheDir, hostVersion)
+fun installStore(
+    baseUrl: String, cacheDir: String, hostVersion: Int, hostGeneration: String = "", kernelModules: List<String>? = null,
+) {
+    installStoreImpl(baseUrl, cacheDir, hostVersion, hostGeneration, kernelModules)
+}
+
+@RDMA
+fun syncKernelFromStore() {
+    syncKernelExecute()
 }
 
 @RDMA
@@ -38,8 +52,33 @@ fun resync(pluginId: String, version: Int, onDone: (String) -> Unit, onError: (S
     resyncExecute(pluginId, version, onDone, onError)
 }
 
-internal expect fun installStoreImpl(baseUrl: String, cacheDir: String, hostVersion: Int)
+internal expect fun installStoreImpl(
+    baseUrl: String, cacheDir: String, hostVersion: Int, hostGeneration: String, kernelModules: List<String>?,
+)
+
+internal expect fun syncKernelExecute()
 
 internal expect fun generateExecute(code: String, onDone: (String) -> Unit, onError: (String) -> Unit)
 
 internal expect fun resyncExecute(pluginId: String, version: Int, onDone: (String) -> Unit, onError: (String) -> Unit)
+
+internal fun updateKeys(forward: Map<String, String>, applied: Map<String, String>, required: List<String>, pluginBundle: String?): List<String> =
+    (forward.filter { (module, hash) -> applied[module] != hash }.values +
+        required.filter { it !in forward.values } + listOfNotNull(pluginBundle)).distinct()
+
+internal fun encodeForward(host: Int, generation: String, forward: Map<String, String>): String = buildJsonObject {
+    put("hostVersion", host)
+    put("hostGeneration", generation)
+    put("forward", JsonObject(forward.mapValues { JsonPrimitive(it.value) }))
+}.toString()
+
+internal fun decodeForward(text: String, host: Int, generation: String): Map<String, String> {
+    val saved = Json.parseToJsonElement(text) as? JsonObject ?: return emptyMap()
+    if ((saved["hostVersion"] as? JsonPrimitive)?.intOrNull != host ||
+        (saved["hostGeneration"] as? JsonPrimitive)?.contentOrNull != generation
+    ) return emptyMap()
+    val forward = saved["forward"] as? JsonObject ?: return emptyMap()
+    return forward.mapNotNull { (module, hash) ->
+        (hash as? JsonPrimitive)?.contentOrNull?.let { module to it }
+    }.toMap()
+}

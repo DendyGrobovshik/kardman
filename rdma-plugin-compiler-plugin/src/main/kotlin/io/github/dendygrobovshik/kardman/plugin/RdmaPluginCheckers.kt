@@ -188,7 +188,6 @@ object RdmaPluginRegularClassChecker : FirDeclarationChecker<FirRegularClass>(Mp
             RdmaPluginTransformState.isClassQualifiedName(fqnOf(ref.coneTypeSafe<ConeClassLikeType>()) ?: "")
         } ?: return
         val parentFqn = fqnOf(superRef.coneTypeSafe<ConeClassLikeType>()) ?: return
-        val className = declaration.name.asString()
         val qualifiedName = declaration.symbol.classId.asSingleFqName().asString()
         val path = filePathOf(context) ?: return
         val text = RdmaPluginTransformState.textOf(path)
@@ -203,7 +202,7 @@ object RdmaPluginRegularClassChecker : FirDeclarationChecker<FirRegularClass>(Mp
 
         RdmaPluginTransformState.registerSubclass(
             qualifiedName,
-            RdmaSubclass(className, qualifiedName, parentFqn.substringAfterLast('.'), overrides, parentFqn),
+            RdmaSubclass(parentFqn, overrides),
         )
 
         val src = declaration.source ?: return

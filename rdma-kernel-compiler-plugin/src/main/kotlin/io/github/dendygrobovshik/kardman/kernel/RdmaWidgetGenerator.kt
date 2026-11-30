@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaType
 import io.github.dendygrobovshik.kardman.types.RdmaTypeRef
@@ -22,9 +23,9 @@ import java.io.OutputStream
 
 /**
  * Generates the typed, per-widget host bridge (Variant A):
- *  - `RdmaWidgetEntries.kt`  — one `@Composable` entry per widget (runs in `rdma-runtime`),
+ *  - `RdmaWidgetEntries_*.kt` — one `@Composable` entry per widget (runs in `rdma-runtime`),
  *    marshaling content/callback lambdas via `RdmaComposeHost.nativeInvokeScopeBlock`/`nativeInvokeCallback`.
- *  - `RdmaWidgetBridge.h/cpp` — one JSI `HostFunction` per widget (`RDMA.composeXxx`) + JNI cache.
+ *  - `RdmaWidgetBridge.h/cpp` — one JSI `HostFunction` per widget on its Kotlin package object + JNI cache.
  *
  * Defaulted trailing parameters are supported via the "resolved-vals" scheme: the entry takes the
  * raw parameters as `_p0.._pN` plus a trailing `mask: Int`, and re-materializes each value with an
@@ -42,7 +43,7 @@ class RdmaWidgetGenerator(
 
     // Package of the generated host-side widget entries (RdmaWidgetEntries.kt).
     // This is user code, so it must not live in the framework runtime package.
-    private val widgetEntriesPackage = "$kernelPackage.rdma"
+    private val widgetEntriesPackage = jniWrapperPackage(kernelPackage, moduleId)
     private val fileSuffix: String = if (moduleId.isEmpty()) "" else "_$moduleId"
     private val entriesFileBase = "RdmaWidgetEntries$fileSuffix"
     private val widgetEntriesClass = "$widgetEntriesPackage.${entriesFileBase}Kt"
@@ -65,9 +66,14 @@ class RdmaWidgetGenerator(
     private fun simpleName(fqn: String): String = fqn.substringAfterLast('.')
 
     fun generate(widgets: List<RdmaFunctionInfo>) {
-        generateKotlinEntries(widgets)
+        // Each original source facade has its own imports. Keeping its widget entries together
+        // lets two files refer to different kernel types with the same simple name in defaults.
+        val ids = JniEntryIds(emptyList(), widgets)
+        widgets.groupBy { it.facadeClass }.toSortedMap().values.forEachIndexed { index, entries ->
+            generateKotlinEntries(index, entries, ids)
+        }
         generateCppHeader(widgets)
-        generateCpp(widgets)
+        generateCpp(widgets, ids)
     }
 
     private fun classify(fn: RdmaFunctionInfo): List<Param> = fn.parameters.map { p ->
@@ -151,9 +157,12 @@ class RdmaWidgetGenerator(
 
     // ---------------------------------------------------------- Kotlin entries
 
-    private fun generateKotlinEntries(widgets: List<RdmaFunctionInfo>) {
-        val out = kotlinOutput("$entriesFileBase.kt", "$entriesFileBase.kt").bufferedWriter()
-        out.write("""package $widgetEntriesPackage
+    private fun generateKotlinEntries(index: Int, widgets: List<RdmaFunctionInfo>, ids: JniEntryIds) {
+        val fileName = "${entriesFileBase}_$index.kt"
+        val out = kotlinOutput(fileName, fileName).bufferedWriter()
+        out.write("""@file:JvmName("${entriesFileBase}Kt")
+@file:JvmMultifileClass
+package $widgetEntriesPackage
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.NonRestartableComposable
@@ -167,10 +176,8 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberCallbackList
 import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent0
 import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
 """)
-        val imports = widgets.map { it.qualifiedName }.distinct().sorted()
-        for (imp in imports) {
-            out.write("import $imp\n")
-        }
+        val pkg = widgets.first().kotlinPackage
+        if (pkg.isNotEmpty()) out.write("import $pkg.*\n")
         val refFqns = widgets
             .flatMap { classify(it) }
             .flatMap { p ->
@@ -183,12 +190,14 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
             }
             .distinct()
             .sorted()
-        for (ref in refFqns) {
-            out.write("import $ref\n")
+        // Types in signatures are fully qualified. A simple name may still occur in an
+        // original default expression (e.g. Modifier()), so import its unambiguous type.
+        for ((_, refs) in refFqns.groupBy(::simpleName)) {
+            if (refs.size == 1) out.write("import ${refs.single()}\n")
         }
         out.write("\n")
         for (fn in widgets) {
-            out.write(entry(fn))
+            out.write(entry(fn, ids.function(fn)))
         }
         out.close()
     }
@@ -200,19 +209,19 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
         else -> emptyList()
     }
 
-    private fun entry(fn: RdmaFunctionInfo): String {
+    private fun entry(fn: RdmaFunctionInfo, entryName: String): String {
         val params = classify(fn)
         val hasDefaults = params.any { it.hasDefault }
-        val entryName = "compose" + fn.name
         val sig = params.mapIndexed { i, p -> "${RdmaDefaultSupport.raw(i)}: ${rawKotlinType(p)}" }
             .plus(if (hasDefaults) listOf("mask: Int") else emptyList())
             .joinToString(", ")
         return buildString {
+            appendLine(JNI_ENTRY_ANNOTATION)
             appendLine("@Composable")
             appendLine("@NonRestartableComposable")
             appendLine("fun $entryName($sig) {")
             params.forEachIndexed { i, p -> append(resolvedDecl(p, i)) }
-            appendLine("    ${fn.name}(")
+            appendLine("    ${fn.qualifiedName}(")
             params.forEach { p -> appendLine("        ${p.name} = ${p.name},") }
             appendLine("    )")
             appendLine("}")
@@ -231,7 +240,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
         // raw must be the primitive itself: an omitted argument arrives as 0 and the
         // mask selects the default.
         is Param.Value -> if (isPrimitive(p.jvmType)) kotlinType(p.jvmType) else "${kotlinType(p.jvmType)}?"
-        is Param.Ref -> "${simpleName(p.fqn)}?"
+        is Param.Ref -> "${p.fqn}?"
         is Param.Content, is Param.Callback -> "Long" // block id
         is Param.ListVal -> "List<${listKotlinType(p.elemFqn)}>?"
         is Param.ListHandle -> "List<Long>?" // block ids
@@ -240,7 +249,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
     /** The Kotlin type of a parameter's resolved value (default applied). */
     private fun resolvedType(p: Param): String = when (p) {
         is Param.Value -> "${kotlinType(p.jvmType)}${if (p.nullable) "?" else ""}"
-        is Param.Ref -> "${simpleName(p.fqn)}${if (p.nullable) "?" else ""}"
+        is Param.Ref -> "${p.fqn}${if (p.nullable) "?" else ""}"
         is Param.Content -> "@Composable ${lambdaType(p.arity, p.paramTypes)}"
         is Param.Callback -> lambdaType(p.arity, p.paramTypes)
         is Param.ListVal -> "List<${listKotlinType(p.elemFqn)}>${if (p.nullable) "?" else ""}"
@@ -254,7 +263,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
 
     private fun rdmaTypeKotlin(t: RdmaTypeRef): String = when (val ty = t.type) {
         is RdmaType.Primitive -> kotlinType(ty.fqn)
-        is RdmaType.Ref -> simpleName(ty.fqn)
+        is RdmaType.Ref -> ty.fqn
         is RdmaType.ListType -> "List<${rdmaTypeKotlin(ty.element)}>"
         is RdmaType.MapType -> "Map<${rdmaTypeKotlin(ty.key)}, ${rdmaTypeKotlin(ty.value)}>"
         is RdmaType.FunctionType -> lambdaType(ty.parameters.size, ty.parameters)
@@ -339,7 +348,7 @@ struct WidgetJniCache {
     jclass entriesClass = nullptr;
 """)
         for (fn in widgets) {
-            out.write("    jmethodID compose${fn.name} = nullptr;\n")
+            out.write("    jmethodID widget_${fn.jniId} = nullptr;\n")
         }
         out.write("""};
 
@@ -355,11 +364,13 @@ $nsClose} // namespace rdma
         out.close()
     }
 
-    private fun generateCpp(widgets: List<RdmaFunctionInfo>) {
+    private fun generateCpp(widgets: List<RdmaFunctionInfo>, ids: JniEntryIds) {
         val out = cppOutput("RdmaWidgetBridge$fileSuffix.cpp", "RdmaWidgetBridge$fileSuffix.cpp").bufferedWriter()
         out.write("""#include "RdmaWidgetBridge$fileSuffix.h"
 #include "RdmaCompose.h"
 #include "ListHandle.h"
+#include "RdmaPackageObject.h"
+#include <RdmaHostArgs.h>
 
 #include <string>
 #include <memory>
@@ -384,12 +395,13 @@ void initWidgetJniCache(JNIEnv* env) {
                 (if (hasDefaults) "I" else "") +
                 "Landroidx/compose/runtime/Composer;" +
                 changedJniSuffix(if (hasDefaults) params.size + 1 else params.size)
-            out.write("    g_widgetCache.compose${fn.name} = env->GetStaticMethodID(g_widgetCache.entriesClass, \"compose${fn.name}\", \"(${sig})V\");\n")
+            out.write("    g_widgetCache.widget_${fn.jniId} = env->GetStaticMethodID(g_widgetCache.entriesClass, \"${ids.function(fn)}\", \"(${sig})V\");\n")
         }
         out.write("""}
 
 void installRdmaWidgetBridge(jsi::Runtime& rt, JavaVM* jvm, jsi::Object& rdma) {
 """)
+        out.write(packageLocals(widgets.map { it.kotlinPackage }))
         for (fn in widgets) {
             out.write(hostFunction(fn))
         }
@@ -404,7 +416,7 @@ $nsClose} // namespace rdma
     private fun hostFunction(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
         val hasDefaults = params.any { it.hasDefault }
-        val jsName = "compose" + fn.name
+        val jsName = RdmaBridgeNames.widget(fn.name)
         val arity = params.size
         val extractions = params.mapIndexed { i, p -> extraction(i, p) }.joinToString("")
         val captures = params.mapIndexed { i, p -> captureExpr(i, p) }.joinToString(", ")
@@ -428,7 +440,8 @@ $nsClose} // namespace rdma
     {
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$jsName"), $arity,
-            [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+            [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* argv, size_t count) -> jsi::Value {
+                const RdmaHostArgs args(r, argv, count, ${params.indexOfLast { !it.hasDefault } + 1});
                 JNIEnv* e = getEnv(jvm);
                 if (!e) return jsi::Value::undefined();
 ${if (hasDefaults) "                int mask = 0;\n" else ""}$extractions
@@ -436,7 +449,7 @@ ${if (hasDefaults) "                int mask = 0;\n" else ""}$extractions
                 RdmaResult result = rdmaCallUi([jvm, composer$captureList]() -> RdmaResult {
                     JNIEnv* e = getEnv(jvm);
                     if (!e) return RdmaResult::undefined();
-                    e->CallStaticVoidMethod(g_widgetCache.entriesClass, g_widgetCache.$jsName, ${callArgs}composer, $changedArgs);
+                    e->CallStaticVoidMethod(g_widgetCache.entriesClass, g_widgetCache.widget_${fn.jniId}, ${callArgs}composer, $changedArgs);
                     RdmaResult err;
                     if (captureJniError(e, err)) return err;
 $cleanups
@@ -445,7 +458,7 @@ $cleanups
                 if (result.kind == RdmaResultKind::Error) return rdmaResultToJsi(r, result);
                 return jsi::Value::undefined();
             });
-        rdma.setProperty(rt, "$jsName", std::move(fn));
+        ${packageLocal(fn.kotlinPackage)}.setProperty(rt, "$jsName", std::move(fn));
     }
 """
     }

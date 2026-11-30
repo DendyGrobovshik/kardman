@@ -16,6 +16,7 @@
 package com.example.plugin.alice
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateListOf
@@ -65,6 +66,7 @@ private inline fun safeSuite(suite: String, block: () -> Unit) {
 
 @Composable
 fun StateTypesProbe() {
+    StateSubListProbe()
     // Each exercise runs exactly once per composition position: recomposition must
     // not repeat the mutations (a `+ 1L` write in composition would loop forever).
     remember {
@@ -77,6 +79,17 @@ fun StateTypesProbe() {
     }
     // Suspend crossings resume on the Hermes-thread dispatcher after composition.
     LaunchedEffect(Unit) { runLongSuspendSuite() }
+}
+
+// The second write checks that a remembered view continues to subscribe after recomposition.
+@Composable
+private fun StateSubListProbe() {
+    val view = remember { mutableStateListOf(0, 0, 0).subList(0, 2).subList(1, 2) }
+    val value = view[0]
+    SideEffect {
+        println("STATE_SUBLIST: $value")
+        if (value < 2) view[0] = value + 1
+    }
 }
 
 private fun runScalarSuite() {

@@ -28,7 +28,7 @@ val c = Cyborg("x")
 ```
 
 ```js
-RDMA.createWithOverrides('Person', ["x", 0], { greet: function() { return "Beep"; } })
+RDMA.createWithOverrides('com.shop.catalog.Person', ["x", 0], { greet: function() { return "Beep"; } })
 ```
 
 The rewrite happens at the flush point, after all files are checked, so it does not depend

@@ -87,16 +87,16 @@ class CAbiKotlinGeneratorTest {
             suspend = true,
         )
         val kotlin = generate(emptyList(), listOf(fn))
-        assertContains(kotlin, "fun rdma_computeSumAsync(completionId: Long, _p0: Int, _p1: Int)")
+        assertContains(kotlin, "fun rdma_async0(completionId: Long, _p0: Int, _p1: Int)")
         assertContains(kotlin, "{ com.example.kernel.computeSum(a, b) }")
         assertContains(kotlin, "RdmaSuspend.completeResult(completionId, call())")
         // C arguments are valid only during the C call: they are converted before the
         // coroutine starts (on another thread), never inside it.
         assertTrue(kotlin.indexOf("val a = _p0") < kotlin.indexOf("RdmaSuspend.launch(completionId)"))
         assertContains(kotlin, "RdmaSuspend.completeError(completionId, t)")
-        assertContains(kotlin, "rdmaRegisterFunction(\"rdma_computeSumAsync\"")
+        assertContains(kotlin, "rdmaRegisterFunction(\"rdma_async0\"")
         // A suspend function must not also be emitted as a synchronous shim.
-        assertFalse(kotlin.contains("fun rdma_computeSum("))
+        assertFalse(kotlin.contains("fun rdma_fn0("))
     }
 
     @Test
@@ -109,11 +109,11 @@ class CAbiKotlinGeneratorTest {
             properties = emptyList(),
         )
         val kotlin = generate(listOf(cls))
-        assertContains(kotlin, "fun rdma_SuspendService_fetchAsync(completionId: Long, receiver: COpaquePointer, _p0: Int)")
+        assertContains(kotlin, "fun rdma_asyncMethod0_fetch(completionId: Long, receiver: COpaquePointer, _p0: Int)")
         assertContains(kotlin, "val self = receiver.obj<com.example.kernel.SuspendService>()")
         assertContains(kotlin, "self.fetch(id)")
-        assertContains(kotlin, "rdmaRegisterFunction(\"rdma_SuspendService_fetchAsync\"")
-        assertFalse(kotlin.contains("fun rdma_SuspendService_fetch("))
+        assertContains(kotlin, "rdmaRegisterFunction(\"rdma_asyncMethod0_fetch\"")
+        assertFalse(kotlin.contains("fun rdma_method0_fetch("))
     }
 
     @Test
@@ -125,13 +125,13 @@ class CAbiKotlinGeneratorTest {
             entries = listOf("GET", "POST"),
         )
         val kotlin = generate(emptyList(), emptyList(), listOf(enum))
-        assertContains(kotlin, "fun rdma_HttpMethod_ordinal(entryName: CPointer<ByteVar>?): Int")
-        assertContains(kotlin, "fun rdma_HttpMethod_valueOf(entryName: CPointer<ByteVar>?): CPointer<ByteVar>?")
+        assertContains(kotlin, "fun rdma_ordinal0(entryName: CPointer<ByteVar>?): Int")
+        assertContains(kotlin, "fun rdma_valueOf0(entryName: CPointer<ByteVar>?): CPointer<ByteVar>?")
         // The handle bridge rebuilds the ENTRY as an owned StableRef handle — the
         // descriptor-driven enum write on iOS resolves it at runtime.
-        assertContains(kotlin, "fun rdma_HttpMethod_valueOfHandle(entryName: CPointer<ByteVar>?): COpaquePointer?")
+        assertContains(kotlin, "fun rdma_enumHandle0(entryName: CPointer<ByteVar>?): COpaquePointer?")
         assertContains(kotlin, "com.example.kernel.HttpMethod.valueOf(entryName?.toKString() ?: \"\").handle()")
-        assertContains(kotlin, "rdmaRegisterFunction(\"rdma_HttpMethod_valueOfHandle\"")
+        assertContains(kotlin, "rdmaRegisterFunction(\"rdma_enumHandle0\"")
         // Registered under the canonical descriptor lookup key as well.
         assertContains(kotlin, "rdmaRegisterFunction(\"rdma_enum_valueOf:com.example.kernel.HttpMethod\"")
     }

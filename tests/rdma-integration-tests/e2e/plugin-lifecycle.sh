@@ -366,7 +366,7 @@ step_9_manual_polyfill_delivered() {
     store_reload
     broadcast_resync "alice:counter" 1
     # The R bundle (manual polyfill) is downloaded + evaluated by the client; the
-    # registration `js("RDMA").aliceTagline = ::aliceTagline_polyfill` re-wires the call.
+    # registration on `RDMA_com_example_kernel_user_alice.aliceTagline` re-wires the call.
     local r_hash
     r_hash=$(python3 -c "import json;print(json.load(open('$VERSIONS_DIR/polyfills.json'))['r']['user_alice']['g1'][-1]['hash'])")
     wait_logcat "RDMA" "polyfill $r_hash evaluated"
@@ -471,6 +471,29 @@ step_11_native_callers_run_hotfix() {
         || fail "a background call blocked past the timeout did not fail loudly: $(echo "$ui" | grep -o 'IO_TIMEOUT[^"]*')"
 }
 
+# The plugin stays at v3 while the next cumulative F drops the override. Both native
+# callers must go through their compiled implementations again, without restarting the app.
+step_11b_revert_native_function() {
+    step "11b: withdraw a kernel hotfix without publishing a plugin"
+    cp "$IT_DIR/Hotfix.kt.orig" "$HOTFIX_SRC"
+    run_gradle :tests:stand:kernel:internal:compileAndroidMain
+    local analysis="$ROOT_DIR/tests/stand/kernel/internal/build/generated/rdma/kernel_manifest_android.json"
+    release "dynamic-release" "$analysis" "$IT_DIR/polyfill-revert"
+    store_reload
+    broadcast_resync "itest:newplug" 3
+    local ui="" tries=0
+    while [ $tries -lt 40 ]; do
+        adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+        ui=$(adb shell cat /sdcard/ui.xml 2>/dev/null || true)
+        if echo "$ui" | grep -q "HOTFIX_HERMES via-native(native-v1:hermes)" &&
+           echo "$ui" | grep -q "UI_HOTFIX native-v1:ui"; then
+            return
+        fi
+        sleep 1; tries=$((tries+1))
+    done
+    fail "reverted kernel function did not switch back to native on both callers"
+}
+
 # 12) Release gate (runtime_rework §6.8): a change to a `suspend` callable cannot be
 # hotfixed yet (its native call sites have no slot), so a dynamic release is refused.
 step_12_release_gate_refuses_partial_hotfix() {
@@ -523,6 +546,7 @@ main() {
     step_9_manual_polyfill_delivered
     step_10_hotfix_native_function
     step_11_native_callers_run_hotfix
+    step_11b_revert_native_function
     step_12_release_gate_refuses_partial_hotfix
 
     echo

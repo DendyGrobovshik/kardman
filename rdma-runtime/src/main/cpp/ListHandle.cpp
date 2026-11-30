@@ -344,7 +344,10 @@ std::vector<RdmaProtoMethod> listMethods() {
         if (n < 2) throw jsi::JSError(r, "subList: range expected");
         jobject sub = c.env->CallObjectMethod(c.ref(), c.j.subList, (jint)a[0].getNumber(), (jint)a[1].getNumber());
         checkAndThrowJs(c.env, r);
-        return createListHandle(r, c.jvm(), c.env->NewGlobalRef(sub), c.elem());
+        auto state = std::make_shared<ListNativeState>(c.jvm(), c.env->NewGlobalRef(sub), c.elem());
+        state->stateBacked_ = c.st->stateBacked_;
+        if (state->stateBacked_) state->compositionRoot_ = c.st->compositionRoot_ ? c.st->compositionRoot_ : c.st;
+        return rdmaNewProxy(r, state->stateBacked_ ? RdmaProtoKind::StateList : RdmaProtoKind::List, state);
     }});
     // One crossing for the whole list (docs/design/runtime_rework.md §3.6).
     m.push_back({"toArray", 0, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
@@ -386,7 +389,7 @@ std::vector<RdmaProtoMethod> stateBacked(std::vector<RdmaProtoMethod> methods) {
         m.fn = [inner](jsi::Runtime& r, const jsi::Value& t, const jsi::Value* a, size_t n) -> jsi::Value {
             if (g_inComposition) {
                 auto st = rdmaListStateOf(r, t);
-                if (st) touchCompositionRead(st);
+                if (st) touchCompositionRead(st->compositionRoot_ ? st->compositionRoot_ : st);
             }
             return inner(r, t, a, n);
         };

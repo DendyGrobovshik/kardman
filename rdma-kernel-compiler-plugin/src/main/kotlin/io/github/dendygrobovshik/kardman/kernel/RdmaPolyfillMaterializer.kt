@@ -16,12 +16,16 @@
 package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaAnalysis
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
+import io.github.dendygrobovshik.kardman.types.RdmaClassPolyfill
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaPolyfill
+import io.github.dendygrobovshik.kardman.types.RdmaPolyfillCallable
+import io.github.dendygrobovshik.kardman.types.RdmaSourceRange
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolSources
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
-import java.util.regex.Pattern
 
 /** One synthetic source file of the polyfill module. */
 data class PolyfillSourceFile(
@@ -29,217 +33,266 @@ data class PolyfillSourceFile(
     val content: String,
 )
 
-/**
- * Materializes the dirty subgraph as a synthetic, self-registering Kotlin/JS module.
- *
- * For each polyfill node it extracts the full declaration text from the original source file,
- * keeps the file's package + imports, and rewrites references to `@RDMA` boundaries that are
- * *outside* the polyfill into typed `RDMA.xxx(...)` calls via a generated `external object RDMA`.
- * Each overridden entry is exported under a stable name via `@JsName` and registered on `RDMA.*`
- * at module load.
- *
- * Note: this first cut bridges top-level `@RDMA` function boundaries. Class constructor/static
- * bridging inside polyfilled classes is a follow-up.
- */
+/** Creates one Kotlin/JS program for an F or R bundle. Each source keeps its Kotlin package. */
 object RdmaPolyfillMaterializer {
+    private data class Export(val target: String, val classShape: RdmaClassPolyfill? = null, val slot: Boolean = false)
+    private data class Source(
+        val file: String,
+        val header: String,
+        val body: String,
+        val fqn: String,
+        val export: Export? = null,
+    )
 
     fun materialize(analysis: RdmaAnalysis, result: PolyfillResult): List<PolyfillSourceFile> {
         if (result.isEmpty) return emptyList()
-        val manualByTarget = analysis.polyfills.associateBy { it.target }
-        val manualEntries = result.entries.filter { it in manualByTarget }.toSet()
-        return materializeAuto(analysis, result, manualEntries) +
-            materializeManual(analysis, manualEntries, manualByTarget)
-    }
-
-    private fun materializeAuto(analysis: RdmaAnalysis, result: PolyfillResult, manualEntries: Set<String>): List<PolyfillSourceFile> {
-        val entries = result.entries - manualEntries
-        val nodes = result.nodes - manualEntries
-        if (nodes.isEmpty()) return emptyList()
-
-        val declsByNode = analysis.declarations
-            .filter { it.kind != RdmaSymbolKind.CLASS_METHOD && it.kind != RdmaSymbolKind.CLASS_PROPERTY }
-            .filter { RdmaSubgraph.nodeOf(it) in nodes }
-
-        val externalFunctions = analysis.declarations
-            .filter { it.isRdma && it.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION }
-            .filter { it.fqn !in entries }
-
-        val externalObject = buildExternalObject(externalFunctions)
-
-        val files = mutableListOf<PolyfillSourceFile>()
-        val byFile = declsByNode.groupBy { it.sourceRange?.file }
-
-        var index = 0
-        for ((file, decls) in byFile) {
-            if (file == null) continue
-            val text = runCatching { File(file).readText() }.getOrNull() ?: continue
-            val header = extractHeader(text)
-            val body = decls.sortedBy { it.sourceRange?.start ?: Int.MAX_VALUE }
-                .joinToString("\n\n") { decl ->
-                    stripPolyfillAnnotation(stripRdmaAnnotation(injectDefaultPrologue(rewriteRdmaCalls(sliceDeclaration(text, decl), externalFunctions), decl)))
-                }
-
-            val content = buildString {
-                if (header.isNotBlank()) append(header.trimEnd()).append("\n\n")
-                if (index == 0 && externalObject.isNotBlank()) append(externalObject).append("\n\n")
-                append(body.trimEnd())
-                if (index == 0) {
-                    append("\n\n")
-                    append(registrationBlock(entries, analysis))
-                }
-                append("\n")
+        val manual = analysis.polyfills.associateBy { it.target }.filterKeys { it in result.entries }
+        val sources = mutableListOf<Source>()
+        for (decl in analysis.declarations) {
+            if (decl.fqn !in result.nodes || decl.fqn in manual) continue
+            // A class's source already includes its members.
+            if (decl.kind == RdmaSymbolKind.CLASS_METHOD || decl.kind == RdmaSymbolKind.CLASS_PROPERTY) continue
+            val export = when {
+                decl.fqn !in result.entries -> null
+                decl.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION -> Export(decl.fqn, slot = true)
+                decl.kind == RdmaSymbolKind.CLASS -> Export(decl.fqn, requireNotNull(decl.classPolyfill) {
+                    "Missing class ABI for F polyfill ${decl.fqn}"
+                })
+                else -> null
             }
-            files += PolyfillSourceFile("Polyfill$index.kt", content)
-            index++
+            val range = requireNotNull(decl.sourceRange) { "Missing source for polyfill declaration ${decl.fqn}" }
+            sources += readSource(range, decl.fqn, export) { injectDefaultPrologue(it, decl) }
         }
-        return files
+        for ((target, polyfill) in manual) sources += readManual(polyfill, Export(target, slot = true))
+        return render(sources, analysis.bridgeFunctions, analysis.moduleId)
     }
 
-    /**
-     * Materializes manual polyfills (§6.3): a `@Polyfill(for = "X") fun x_polyfill(...)` replaces
-     * the auto-materialized `X`. The polyfill function is emitted as-is (its `@RDMA` calls are
-     * rewritten to `RDMA.*`) and registered on the target name.
-     */
-    private fun materializeManual(
+    fun resetForward(module: String): List<PolyfillSourceFile> = listOf(forwardMain(module, "native", emptyList(), emptyList()))
+
+    /** Restores removed functions and classes together so that the entire R bundle runs one main. */
+    fun materializeRemoved(
         analysis: RdmaAnalysis,
-        manualEntries: Set<String>,
-        manualByTarget: Map<String, RdmaPolyfill>,
+        removedFunctions: List<String>,
+        snapshot: RdmaSymbolSources,
+        removedClasses: List<String> = emptyList(),
     ): List<PolyfillSourceFile> {
-        if (manualEntries.isEmpty()) return emptyList()
-        val declByFqn = analysis.declarations.associateBy { it.fqn }
-
-        val externalFunctions = analysis.declarations
-            .filter { it.isRdma && it.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION }
-            .filter { it.fqn !in manualEntries }
-        val externalObject = buildExternalObject(externalFunctions)
-
-        // First pass: collect the emitted body + registration for each manual entry so that the
-        // registration can be consolidated into a single eager `main()` (a DCE root that runs on
-        // module load), rather than a lazy top-level property that DCE strips away.
-        val entries = mutableListOf<Pair<String, Pair<String, String>>>() // header to (body, registrationLine)
-        for (target in manualEntries.sorted()) {
-            val polyfill = manualByTarget[target] ?: continue
-            val range = polyfill.sourceRange ?: continue
-            val text = runCatching { File(range.file).readText() }.getOrNull() ?: continue
-            val header = extractHeader(text)
-            val body = stripPolyfillAnnotation(stripRdmaAnnotation(rewriteRdmaCalls(text.substring(range.start, range.end), externalFunctions)))
-            val polyfillName = polyfill.fqn.substringAfterLast('.')
-            entries += header to (body to registrationLines(target, polyfillName))
-        }
-        if (entries.isEmpty()) return emptyList()
-
-        val registration = buildString {
-            append("fun main() {\n")
-            entries.forEach { append(it.second.second).append("\n") }
-            append("}\n\n")
-            append(INSTALL_SLOT_HELPER)
-        }
-
-        val files = mutableListOf<PolyfillSourceFile>()
-        var index = 0
-        for ((header, bodyAndReg) in entries) {
-            val body = bodyAndReg.first
-            val content = buildString {
-                if (header.isNotBlank()) append(header.trimEnd()).append("\n\n")
-                if (index == 0 && externalObject.isNotBlank()) append(externalObject).append("\n\n")
-                append(body.trimEnd())
-                if (index == 0) {
-                    append("\n\n")
-                    append(registration)
-                }
-                append("\n")
+        val manual = analysis.polyfills.associateBy { it.target }
+        val sources = mutableListOf<Source>()
+        for (target in (removedFunctions + removedClasses).distinct().sorted()) {
+            val shape = if (target in removedClasses) requireNotNull(snapshot.classPolyfills[target]) {
+                "Missing class ABI for R polyfill $target"
+            } else null
+            val export = Export(target, shape)
+            val override = manual[target]?.takeIf { shape == null }
+            if (override != null) {
+                sources += readManual(override, export)
+                continue
             }
-            files += PolyfillSourceFile("PolyfillManual$index.kt", content)
-            index++
+            val snippet = requireNotNull(snapshot.sources[target]) { "Cannot restore $target: missing source snapshot and no manual polyfill" }
+            // Snapshots contain the original imports (aliases included). Old stand fixtures may
+            // contain only a declaration; its package is still known from the changelog.
+            val header = extractHeader(snippet).ifBlank { packageLine(packageOf(target)) }
+            val body = snippet.lines().filterNot(::isHeaderLine).joinToString("\n")
+            sources += Source(target, header, stripAnnotations(body), target, export)
+        }
+        return render(sources, snapshot.bridgeFunctions + analysis.bridgeFunctions)
+    }
+
+    fun materializeRemovedClasses(
+        analysis: RdmaAnalysis,
+        removedClasses: List<String>,
+        snapshot: RdmaSymbolSources,
+    ): List<PolyfillSourceFile> = materializeRemoved(analysis, emptyList(), snapshot, removedClasses)
+
+    private fun readManual(polyfill: RdmaPolyfill, export: Export): Source {
+        val range = requireNotNull(polyfill.sourceRange) { "Missing source for manual polyfill ${polyfill.fqn}" }
+        return readSource(range, polyfill.fqn, export) { it }
+    }
+
+    private fun readSource(range: RdmaSourceRange, fqn: String, export: Export?, prepare: (String) -> String): Source {
+        val text = File(range.file).readText()
+        val body = prepare(stripAnnotations(text.substring(range.start, range.end)))
+        return Source(range.file, extractHeader(text), body, fqn, export)
+    }
+
+    private fun render(sources: List<Source>, functions: List<RdmaPolyfillCallable>, forwardModule: String? = null): List<PolyfillSourceFile> {
+        if (sources.isEmpty()) return emptyList()
+        val files = mutableListOf<PolyfillSourceFile>()
+        val installers = mutableListOf<String>()
+        val occupied = (sources.map { it.fqn } + functions.map { it.fqn }).toMutableSet()
+        val callableNames = functions.map { it.fqn }.toSet()
+        val references = mutableMapOf<String, String>()
+        val wrapped = mutableSetOf<String>()
+        for ((i, group) in sources.groupBy { it.file }.values.withIndex()) {
+            val header = group.first().header
+            val exports = group.filter { it.export != null }
+            val pkg = packageOf(group.first().fqn)
+            val prefix = if (pkg.isEmpty()) "" else "$pkg."
+            val content = buildString {
+                if (header.isNotBlank()) appendLine(header).appendLine()
+                for ((j, source) in group.withIndex()) {
+                    val name = source.fqn.substringAfterLast('.')
+                    references[source.fqn] = "::`$name`"
+                    if (source.export?.target == source.fqn && source.fqn in callableNames) {
+                        // Keep co-emitted entries behind their package stubs too. A caller
+                        // retained from this bundle must see the next replacement of its callee.
+                        var holder = "__kardmanBody${i}_$j"
+                        while (!occupied.add(prefix + holder)) holder += "_"
+                        val ref = if (name == "reference") "functionReference" else "reference"
+                        appendLine("private object $holder {")
+                        appendLine(source.body.trim())
+                        appendLine("    fun $ref() = ::`$name`")
+                        appendLine("}").appendLine()
+                        references[source.fqn] = "$holder.$ref()"
+                        wrapped += source.fqn
+                    } else {
+                        appendLine(source.body.trim()).appendLine()
+                    }
+                }
+                if (exports.isNotEmpty()) {
+                    // Registration sits beside the implementation, so a private manual polyfill
+                    // and homonyms in two different packages are both valid.
+                    var install = "__kardmanInstallPolyfill$i"
+                    while (!occupied.add(prefix + install)) install += "_"
+                    installers += if (pkg.isEmpty()) install else "${kotlinPackage(pkg)}.$install"
+                    appendLine("internal fun $install() {")
+                    appendLine("    val global = js(\"globalThis\")")
+                    for (source in exports) {
+                        val export = requireNotNull(source.export)
+                        val obj = RdmaBridgeNames.packageObject(packageOf(export.target))
+                        val name = export.target.substringAfterLast('.')
+                        appendLine("    if (global.$obj == null) global.$obj = js(\"Object.create(null)\")")
+                        if (export.classShape != null) {
+                            append(RdmaClassPolyfills.registration(export.classShape, name, obj))
+                            continue
+                        }
+                        val ref = references.getValue(source.fqn)
+                        val member = "global.$obj[\"${RdmaBridgeNames.function(name)}\"]"
+                        appendLine("    $member = $ref")
+                        if (export.slot) {
+                            appendLine("    if (js(\"RDMA\").installSlot != null) js(\"RDMA\").installSlot(${kotlinString(export.target)}, $member)")
+                        }
+                    }
+                    appendLine("}")
+                }
+            }
+            files += PolyfillSourceFile("Polyfill$i.kt", content)
+        }
+        // The original Kotlin namespace resolves aliases, qualified calls, local shadowing and
+        // callable references. A file-level JsQualifier on an external function would cache the
+        // function at bundle load. These inline bodies instead read the current package member.
+        val emitted = sources.map { it.fqn }.toSet()
+        val externals = functions.associateBy { it.fqn }.values.filter { it.fqn !in emitted || it.fqn in wrapped }
+        val groups = externals.groupBy { packageOf(it.fqn) }.toSortedMap()
+        for ((index, group) in groups.entries.withIndex()) {
+            val (pkg, entries) = group
+            val obj = RdmaBridgeNames.packageObject(pkg)
+            val content = buildString {
+                appendLine("@file:Suppress(\"NOTHING_TO_INLINE\", \"unused\")")
+                appendLine(packageLine(pkg)).appendLine()
+                for (fn in entries.sortedBy { it.fqn }) {
+                    val name = fn.fqn.substringAfterLast('.')
+                    val params = fn.parameters.joinToString(", ") {
+                        "`${it.name}`: dynamic" + if (it.hasDefault) " = js(\"undefined\")" else ""
+                    }
+                    val args = fn.parameters.joinToString(", ") { "`${it.name}`" }
+                    appendLine("internal inline fun `$name`($params): ${fn.resultType} =")
+                    appendLine("    js(\"$obj\")[\"${RdmaBridgeNames.function(name)}\"]($args)")
+                }
+            }
+            files += PolyfillSourceFile("PolyfillStubs$index.kt", content)
+        }
+        if (installers.isNotEmpty()) {
+            files += if (forwardModule == null) {
+                PolyfillSourceFile("PolyfillMain.kt", "fun main() {\n" + installers.joinToString("\n") { "    $it()" } + "\n}\n")
+            } else {
+                val members = sources.mapNotNull { it.export }.flatMap { export ->
+                    val obj = RdmaBridgeNames.packageObject(packageOf(export.target))
+                    val name = export.target.substringAfterLast('.')
+                    val keys = when {
+                        export.classShape?.enumApi != null -> listOf(RdmaBridgeNames.enumOrdinal(name), RdmaBridgeNames.enumValueOf(name))
+                        export.classShape != null -> listOf(RdmaBridgeNames.factory(name)) +
+                            export.classShape.api?.statics.orEmpty().map { RdmaBridgeNames.staticMember(name, it.name) }
+                        else -> listOf(RdmaBridgeNames.function(name))
+                    }
+                    keys.map { Triple(obj, it, export.target.takeIf { export.slot }) }
+                }
+                val token = RdmaContentHasher.sha256(files.joinToString("\u0000") { it.content })
+                forwardMain(forwardModule, token, members, installers)
+            }
         }
         return files
     }
 
-    private fun buildExternalObject(externalFunctions: List<RdmaDeclaration>): String {
-        if (externalFunctions.isEmpty()) return ""
-        val members = externalFunctions
-            .sortedBy { it.fqn }
-            .mapNotNull { decl -> dynamicSignature(decl)?.let { "    $it" } }
-            .joinToString("\n")
-        if (members.isEmpty()) return ""
-        return "external object RDMA {\n$members\n}"
+    /** Replacing a cumulative F also retires entries that returned to native since its predecessor.
+     * Original property descriptors are saved before the first override; a later R may own the
+     * same name, so only restore a JS member if it still points to this F. */
+    private fun forwardMain(module: String, token: String, members: List<Triple<String, String, String?>>, installers: List<String>): PolyfillSourceFile {
+        val entries = members.joinToString { (pkg, key, slot) ->
+            "arrayOf<dynamic>(${kotlinString(pkg)}, ${kotlinString(key)}, ${slot?.let(::kotlinString) ?: "null"})"
+        }
+        return PolyfillSourceFile("PolyfillMain.kt", buildString {
+            appendLine("fun main() {")
+            appendLine("    val replace = js(\"\"\"" + replaceForwardJs + "\"\"\")")
+            appendLine("    replace(${kotlinString(module)}, ${kotlinString(token)}, arrayOf<dynamic>($entries), {")
+            for (install in installers) appendLine("        $install()")
+            appendLine("    })")
+            appendLine("}")
+        })
     }
 
-    /**
-     * A dynamic-typed declaration of an external `@RDMA` top-level function. The polyfill only
-     * *calls* these (the `RDMA.<name>(...)` rewrite), so the exact parameter types are irrelevant
-     * at runtime (JS is dynamic) and are erased to `dynamic` so the emitted module compiles
-     * standalone, without the kernel's Kotlin types in scope.
-     */
-    private fun dynamicSignature(decl: RdmaDeclaration): String? {
-        val range = decl.sourceRange ?: return null
-        val text = runCatching { File(range.file).readText() }.getOrNull() ?: return null
-        val full = text.substring(range.start, range.end)
-        val funIdx = full.indexOf("fun ")
-        if (funIdx < 0) return null
-        val after = full.substring(funIdx)
-        val open = after.indexOf('(')
-        if (open < 0) return null
-
-        // Walk the parameter list tracking nested (), <> and [] (and `->` arrows) so commas inside
-        // generics or lambda types don't split the list.
-        val params = mutableListOf<String>()
-        val current = StringBuilder()
-        var depth = 0
-        var angle = 0
-        var bracket = 0
-        var i = open + 1
-        while (i < after.length) {
-            val c = after[i]
-            when {
-                c == '-' && i + 1 < after.length && after[i + 1] == '>' -> { current.append(c).append('>'); i++ }
-                c == '(' -> { depth++; current.append(c) }
-                c == ')' -> {
-                    if (depth == 0) { if (current.isNotBlank()) params.add(current.toString().trim()); break }
-                    depth--; current.append(c)
-                }
-                c == '<' -> { angle++; current.append(c) }
-                c == '>' -> { if (angle > 0) angle--; current.append(c) }
-                c == '[' -> { bracket++; current.append(c) }
-                c == ']' -> { if (bracket > 0) bracket--; current.append(c) }
-                c == ',' && depth == 0 && angle == 0 && bracket == 0 -> { params.add(current.toString().trim()); current.clear() }
-                else -> current.append(c)
+    private val replaceForwardJs = """
+        (function(module, token, entries, install) {
+            var registry = RDMA.forwardOverrides || (RDMA.forwardOverrides = Object.create(null));
+            var old = registry[module];
+            if (old && old.token === token) return;
+            function capture(entry) {
+                var obj = globalThis[entry[0]];
+                return {entry: entry, descriptor: obj && Object.getOwnPropertyDescriptor(obj, entry[1])};
             }
-            i++
-        }
-        val name = decl.fqn.substringAfterLast('.')
-        val signature = params.mapIndexed { idx, _ -> "p$idx: dynamic" }.joinToString(", ")
-        return "fun $name($signature): dynamic"
-    }
+            function restore(saved) {
+                var entry = saved.entry, obj = globalThis[entry[0]];
+                if (saved.descriptor) Object.defineProperty(obj, entry[1], saved.descriptor);
+                else if (obj) delete obj[entry[1]];
+            }
+            function slot(entry, value) {
+                if (entry[2] !== null && RDMA.installSlot) RDMA.installSlot(entry[2], value);
+            }
+            var previous = old ? old.members.map(function(m) { return capture(m.entry); }) : [];
+            if (old) old.members.forEach(function(m) {
+                var obj = globalThis[m.entry[0]];
+                if (obj && obj[m.entry[1]] === m.installed) restore(m);
+                slot(m.entry, null);
+            });
+            var next = entries.map(capture);
+            try {
+                install();
+                next.forEach(function(m) { m.installed = globalThis[m.entry[0]][m.entry[1]]; });
+                registry[module] = {token: token, members: next};
+            } catch (error) {
+                next.forEach(function(m) { restore(m); slot(m.entry, null); });
+                previous.forEach(restore);
+                if (old) old.members.forEach(function(m) { slot(m.entry, m.installed); });
+                throw error;
+            }
+        })
+    """.trimIndent()
 
-    private fun sliceDeclaration(text: String, decl: RdmaDeclaration): String {
-        val range = decl.sourceRange ?: return ""
-        return text.substring(range.start, range.end)
-    }
+    private fun kotlinString(text: String): String = JsonPrimitive(text).toString().replace("$", "\\$")
+    private fun packageOf(fqn: String): String = fqn.substringBeforeLast('.', "")
+    private fun kotlinPackage(pkg: String): String = pkg.split('.').joinToString(".") { "`$it`" }
+    private fun packageLine(pkg: String): String = if (pkg.isEmpty()) "" else "package ${kotlinPackage(pkg)}"
 
-    private fun extractHeader(text: String): String =
-        text.lines().filter { line ->
-            val t = line.trimStart()
-            (t.startsWith("package ") || t.startsWith("import ")) &&
-                !t.endsWith(".RDMA") &&
-                !t.endsWith(".Polyfill")
-        }.joinToString("\n")
+    private fun isHeaderLine(line: String): Boolean =
+        line.trimStart().startsWith("package ") || line.trimStart().startsWith("import ")
 
-    private fun stripRdmaAnnotation(source: String): String =
-        source.replace(Regex("@RDMA\\b\\s*"), "")
+    private fun extractHeader(text: String): String = text.lines()
+        .filter(::isHeaderLine)
+        .filterNot { it.trimEnd().endsWith(".RDMA") || it.trimEnd().endsWith(".Polyfill") }
+        .joinToString("\n")
 
-    private fun stripPolyfillAnnotation(source: String): String =
-        source.replace(Regex("@Polyfill\\s*\\([^)]*\\)\\s*"), "")
-
-    private fun rewriteRdmaCalls(source: String, externalFunctions: List<RdmaDeclaration>): String {
-        var result = source
-        val names = externalFunctions.map { it.fqn.substringAfterLast('.') }.toSet()
-        for (name in names) {
-            val regex = Regex("(?<![A-Za-z0-9_])${Pattern.quote(name)}(?=\\s*\\()")
-            result = regex.replace(result) { "RDMA.$name" }
-        }
-        return result
-    }
+    private fun stripAnnotations(text: String): String =
+        text.replace(Regex("@RDMA\\b\\s*"), "").replace(Regex("@Polyfill\\s*\\([^)]*\\)\\s*"), "")
 
     /**
      * Injects a default-parameter prologue into a polyfilled top-level function. The plugin calls
@@ -337,150 +390,4 @@ object RdmaPolyfillMaterializer {
         return null
     }
 
-    private fun registrationBlock(entries: Set<String>, analysis: RdmaAnalysis): String {
-        val fqns = entries
-            .mapNotNull { fqn -> analysis.declarations.firstOrNull { it.fqn == fqn } }
-            .filter { it.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION }
-            .map { it.fqn }
-            .sortedBy { it.substringAfterLast('.') }
-        if (fqns.isEmpty()) return ""
-        val lines = fqns.joinToString("\n") { fqn -> registrationLines(fqn, fqn.substringAfterLast('.')) }
-        return buildString {
-            append("fun main() {\n")
-            append(lines)
-            append("\n}\n\n")
-            append(INSTALL_SLOT_HELPER)
-        }
-    }
-
-    /**
-     * `RDMA.<name> = fn` serves JS callers (every host understands it); on a host with
-     * hotfix slots (docs/design/runtime_rework.md §6.3) `RDMA.installSlot` additionally
-     * routes native callers of the callable to the same implementation.
-     */
-    private fun registrationLines(fqn: String, implName: String): String {
-        val name = fqn.substringAfterLast('.')
-        return "    js(\"RDMA\").$name = ::$implName\n    rdmaInstallSlot(\"$fqn\", ::$implName)"
-    }
-
-    private const val INSTALL_SLOT_HELPER =
-        "private fun rdmaInstallSlot(fqn: String, fn: dynamic) {\n" +
-            "    val rdma = js(\"RDMA\")\n" +
-            "    if (rdma.installSlot != null) rdma.installSlot(fqn, fn)\n" +
-            "}\n"
-
-    /**
-     * Materializes the `R` polyfill — re-providing removed `@RDMA` symbols from their last-known
-     * source (snapshotted at the previous release) so old plugins keep working on a new host
-     * (§5.1, §7.1 S4).
-     *
-     * Only top-level `@RDMA` functions are re-provided (the same boundary as the F materializer);
-     * class re-provisioning is a follow-up.
-     */
-    fun materializeRemoved(
-        analysis: RdmaAnalysis,
-        removedFunctions: List<String>,
-        snapshot: RdmaSymbolSources,
-    ): List<PolyfillSourceFile> {
-        if (removedFunctions.isEmpty()) return emptyList()
-        val manualByTarget = analysis.polyfills.associateBy { it.target }
-        val manual = removedFunctions.filter { it in manualByTarget }.toSet()
-        val snapshotOnly = removedFunctions.filter { it !in manualByTarget }
-        return materializeManual(analysis, manual, manualByTarget) +
-            materializeRemovedFromSnapshot(analysis, snapshotOnly, snapshot)
-    }
-
-    /**
-     * Materializes the `R` polyfill for removed `@RDMA` classes (§5.1, §7.1 S4): re-emits the
-     * class from its last-known source and re-registers `RDMA.create<Name>` as a JS factory
-     * (`new Name(...)`), so old plugins that `RDMA.create<Name>(...)` keep working.
-     *
-     * Concrete classes are re-provided. Open-method/vtable dispatch and companion statics of a
-     * removed class are still a follow-up (they live in the native bridge, not the JS class).
-     */
-    fun materializeRemovedClasses(
-        analysis: RdmaAnalysis,
-        removedClasses: List<String>,
-        snapshot: RdmaSymbolSources,
-    ): List<PolyfillSourceFile> {
-        if (removedClasses.isEmpty()) return emptyList()
-
-        val externalFunctions = analysis.declarations
-            .filter { it.isRdma && it.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION }
-            .filter { it.fqn !in removedClasses }
-        val externalObject = buildExternalObject(externalFunctions)
-
-        val files = mutableListOf<PolyfillSourceFile>()
-        val registrations = mutableListOf<String>()
-        val bodies = mutableListOf<String>()
-        var index = 0
-        for (fqn in removedClasses.sorted()) {
-            val snippet = snapshot.sources[fqn] ?: continue
-            val simpleName = fqn.substringAfterLast('.')
-            val body = stripRdmaAnnotation(rewriteRdmaCalls(snippet, externalFunctions))
-            bodies += body.trimEnd()
-            registrations += "    js(\"RDMA\").create$simpleName = js(\"(...args) => new $simpleName(...args)\")"
-            files += PolyfillSourceFile("PolyfillRClass$index.kt", body.trimEnd())
-            index++
-        }
-        if (bodies.isNotEmpty()) {
-            val registration = buildString {
-                append("fun main() {\n")
-                registrations.forEach { append(it).append("\n") }
-                append("}")
-            }
-            val content = buildString {
-                append(bodies[0])
-                append("\n\n")
-                if (externalObject.isNotBlank()) append(externalObject).append("\n\n")
-                append(registration)
-                append("\n")
-            }
-            files[0] = PolyfillSourceFile("PolyfillRClass0.kt", content)
-        }
-        return files
-    }
-
-    private fun materializeRemovedFromSnapshot(
-        analysis: RdmaAnalysis,
-        removedFunctions: List<String>,
-        snapshot: RdmaSymbolSources,
-    ): List<PolyfillSourceFile> {
-        if (removedFunctions.isEmpty()) return emptyList()
-
-        val externalFunctions = analysis.declarations
-            .filter { it.isRdma && it.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION }
-            .filter { it.fqn !in removedFunctions }
-        val externalObject = buildExternalObject(externalFunctions)
-
-        val files = mutableListOf<PolyfillSourceFile>()
-        val registrations = mutableListOf<String>()
-        val bodies = mutableListOf<String>()
-        var index = 0
-        for (fqn in removedFunctions.sorted()) {
-            val snippet = snapshot.sources[fqn] ?: continue
-            val body = stripRdmaAnnotation(rewriteRdmaCalls(snippet, externalFunctions))
-            val name = fqn.substringAfterLast('.')
-            bodies += body.trimEnd()
-            registrations += "    js(\"RDMA\").$name = ::$name"
-            files += PolyfillSourceFile("PolyfillR$index.kt", body.trimEnd())
-            index++
-        }
-        if (bodies.isNotEmpty()) {
-            val registration = buildString {
-                append("fun main() {\n")
-                registrations.forEach { append(it).append("\n") }
-                append("}")
-            }
-            val content = buildString {
-                append(bodies[0])
-                append("\n\n")
-                if (externalObject.isNotBlank()) append(externalObject).append("\n\n")
-                append(registration)
-                append("\n")
-            }
-            files[0] = PolyfillSourceFile("PolyfillR0.kt", content)
-        }
-        return files
-    }
 }

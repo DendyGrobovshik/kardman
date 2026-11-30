@@ -21,6 +21,7 @@
 #include "MapHandle.h"
 #include "RdmaNativeState.h"
 #include "RdmaBlocks.h"
+#include "RdmaComponents.h"
 #include "RdmaIdentity.h"
 #include "RdmaVtable.h"
 #include "RdmaTrace.h"
@@ -1177,51 +1178,12 @@ void invokeScopeBlock1(jsi::Runtime& rt, long blockId, jobject composerGlobal, j
 
 // ------------------------------------------------------------- components
 
-namespace {
-struct ComponentRegistry {
-    std::mutex mutex;
-    std::unordered_map<std::string, int64_t> ids; // name -> retained block
-};
-ComponentRegistry& componentRegistry() {
-    static ComponentRegistry r;
-    return r;
-}
-
-void notifyComponentsChanged() {
+void rdmaNotifyComponentsChanged() {
+    g_contentVersion.fetch_add(1, std::memory_order_release);
     JNIEnv* e = getEnv(g_composeCache.jvm);
     if (!e || !g_composeCache.composeHostClass || !g_composeCache.onComponentsChanged) return;
     e->CallStaticVoidMethod(g_composeCache.composeHostClass, g_composeCache.onComponentsChanged);
     if (e->ExceptionCheck()) e->ExceptionClear();
-}
-} // namespace
-
-int64_t rdmaComponentBlock(const std::string& name) {
-    auto& reg = componentRegistry();
-    std::lock_guard<std::mutex> lk(reg.mutex);
-    auto it = reg.ids.find(name);
-    return it == reg.ids.end() ? 0 : it->second;
-}
-
-// Registers `fn` as the component `name` (replacing an earlier one) and tells the host,
-// so call sites still waiting for it compose. JS thread.
-static void registerComponentBlock(jsi::Runtime& rt, const std::string& name, const std::string& paramDescs,
-                                   const jsi::Function& fn, const std::string& pluginId) {
-    int64_t id = rdmaBlockRegisterPlugin(rt, fn, pluginId);
-    rdmaBlockSetParamDescs(id, paramDescs);
-    rdmaBlockRetain(id);
-    int64_t old = 0;
-    {
-        auto& reg = componentRegistry();
-        std::lock_guard<std::mutex> lk(reg.mutex);
-        auto it = reg.ids.find(name);
-        if (it != reg.ids.end()) old = it->second;
-        reg.ids[name] = id;
-    }
-    if (old) rdmaBlockRelease(old);
-    // Hosts that want new code at once (not at the next appearance) key on this.
-    g_contentVersion.fetch_add(1, std::memory_order_release);
-    LOGI("Component registered: %s", name.c_str());
-    notifyComponentsChanged();
 }
 
 void invokeComponent(jsi::Runtime& rt, int64_t blockId, jobject composerGlobal, jobjectArray args) {
@@ -1234,6 +1196,7 @@ void invokeComponent(jsi::Runtime& rt, int64_t blockId, jobject composerGlobal, 
     {
         JniLocalFrame frame(env);
         const jsize n = args ? env->GetArrayLength(args) : 0;
+        if (!rdmaCheckComponentArity(blockId, descs.size(), n)) return;
         for (jsize i = 0; i < n; i++) {
             jobject elem = env->GetObjectArrayElement(args, i);
             const bool typed = (size_t)i < descs.size() && !descs[(size_t)i].empty();
@@ -1367,18 +1330,7 @@ void initRdmaComposeJniCache(JNIEnv* env) {
 void installRdmaComposeBridge(jsi::Runtime& rt, HostContext jvm) {
     jsi::Object rdma(rt);
 
-    auto registerComponentFn = jsi::Function::createFromHostFunction(
-        rt, jsi::PropNameID::forAscii(rt, "registerComponent"), 4,
-        [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-            if (count < 3 || !args[0].isString() || !args[2].isObject() || !args[2].asObject(r).isFunction(r)) {
-                throw jsi::JSError(r, "registerComponent(name, paramDescs, content, pluginId): bad arguments");
-            }
-            std::string descs = args[1].isString() ? args[1].getString(r).utf8(r) : "";
-            std::string pid = (count > 3 && args[3].isString()) ? args[3].getString(r).utf8(r) : "";
-            registerComponentBlock(r, args[0].getString(r).utf8(r), descs, args[2].asObject(r).asFunction(r), pid);
-            return jsi::Value::undefined();
-        });
-    rdma.setProperty(rt, "registerComponent", std::move(registerComponentFn));
+    rdmaInstallComponentFunctions(rt, rdma);
 
     auto setEmptyFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "setComposerEmpty"), 1,
@@ -1558,22 +1510,26 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext jvm) {
     auto installSlotFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "installSlot"), 2,
         [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-            if (count < 2 || !args[0].isString() || !args[1].isObject() || !args[1].asObject(r).isFunction(r)) {
+            if (count < 2 || !args[0].isString() || (!args[1].isNull() &&
+                    (!args[1].isObject() || !args[1].asObject(r).isFunction(r)))) {
                 return jsi::Value(false);
             }
             JNIEnv* e = getEnv(g_composeCache.jvm);
             if (!e) return jsi::Value(false);
             std::string fqn = args[0].getString(r).utf8(r);
-            int64_t id = rdmaBlockRegisterExplicit(
-                std::make_shared<jsi::Function>(args[1].asObject(r).asFunction(r)), "hotfix");
-            rdmaBlockRetain(id);
+            int64_t id = 0;
+            if (!args[1].isNull()) {
+                id = rdmaBlockRegisterExplicit(std::make_shared<jsi::Function>(args[1].asObject(r).asFunction(r)), "hotfix");
+                rdmaBlockRetain(id);
+            }
             int64_t previous = 0;
             {
                 auto& reg = slotRegistry();
                 std::lock_guard<std::mutex> lk(reg.mutex);
                 auto it = reg.installed.find(fqn);
                 if (it != reg.installed.end()) previous = it->second;
-                reg.installed[fqn] = id;
+                if (id) reg.installed[fqn] = id;
+                else reg.installed.erase(fqn);
                 auto cell = reg.cells.find(fqn);
                 if (cell != reg.cells.end()) writeCellBlockId(e, cell->second, id);
             }

@@ -41,17 +41,19 @@ data class PluginRelease(
 /** Client → store re-sync request (§8.2): `(id, version, builtAgainstKernel)` + the host's native `H` and toolchain generation `G`. */
 @Serializable
 data class ResyncRequest(
-    val pluginId: String,
-    val version: Int,
-    val builtAgainstKernel: Int,
+    val pluginId: String? = null,
+    val version: Int = 0,
+    val builtAgainstKernel: Int = 0,
     val hostVersion: Int,
     val hostGeneration: String = "",
+    /** Kernel modules actually linked into this app, when supplied by the host manifest. */
+    val hostModules: List<String>? = null,
 )
 
 /** Store → client re-sync response (§8.2, §7.4). */
 @Serializable
 data class ResyncResponse(
-    val pluginId: String,
+    val pluginId: String?,
     val state: PluginState,
     val severity: UpdateSeverity,
     val status: ResyncStatus,
@@ -59,4 +61,6 @@ data class ResyncResponse(
     val targetVersion: Int,
     val bundleHash: String? = null,
     val polyfills: List<String> = emptyList(),
+    /** Current cumulative F per module for this host and generation, including F needed by the selected plugin. */
+    val forward: Map<String, String> = emptyMap(),
 )

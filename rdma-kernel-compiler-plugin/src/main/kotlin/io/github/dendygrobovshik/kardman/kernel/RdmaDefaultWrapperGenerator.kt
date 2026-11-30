@@ -24,7 +24,7 @@ import io.github.dendygrobovshik.kardman.types.ParameterInfo
 import java.io.OutputStream
 
 /**
- * JNI (JVM/Android) backend: generates a single Kotlin source file with one top-level wrapper
+ * JNI (JVM/Android) backend: generates a Kotlin multifile facade with one top-level wrapper
  * function per defaulted `@RDMA` callable (function, method, constructor).
  *
  * The C++ JNI bridge cannot evaluate an arbitrary Kotlin default expression, so it marshals the
@@ -40,43 +40,36 @@ import java.io.OutputStream
  */
 class RdmaDefaultWrapperGenerator(
     private val kernelPackage: String,
+    private val moduleId: String = "",
     private val output: (String, String) -> OutputStream,
 ) {
 
     fun generate(classInfos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>) {
+        val ids = JniEntryIds(classInfos, functions)
         val fns = functions.filter { !it.suspend && !it.composable && it.parameters.any { p -> p.hasDefault } }
         val methods = classInfos.flatMap { cls ->
             cls.methods.filter { !it.isSuspend && it.parameters.any { p -> p.hasDefault } }.map { cls to it }
         }
         val ctors = classInfos.filter { cls -> cls.constructors.any { c -> c.parameters.any { p -> p.hasDefault } } }
-        if (fns.isEmpty() && methods.isEmpty() && ctors.isEmpty()) return
-
-        val out = output("RdmaDefaultWrappers.kt", "RdmaDefaultWrappers.kt").bufferedWriter()
-        out.write("@file:Suppress(\"unused\", \"FunctionName\")\n\n")
-        out.write("package $kernelPackage\n\n")
-
-        for (fn in fns) {
-            out.write(writeFunction(fn))
-        }
-        for ((cls, m) in methods) {
-            out.write(writeMethod(cls, m))
-        }
-        for (cls in ctors) {
-            for (ctor in cls.constructors) {
-                out.write(writeConstructor(cls, ctor))
+        val wrappers = buildList {
+            fns.forEach { add(it.kotlinPackage to writeFunction(it, ids.function(it))) }
+            methods.forEach { (cls, method) -> add(cls.packageName to writeMethod(cls, method, ids.method(cls, method))) }
+            for (cls in ctors) {
+                cls.constructors.forEach { add(cls.packageName to writeConstructor(cls, it, ids.constructor(cls))) }
             }
         }
-        out.close()
+        val facade = "RdmaDefaultWrappers" + if (moduleId.isEmpty()) "" else "_$moduleId"
+        writeJniFacade(output, facade, jniWrapperPackage(kernelPackage, moduleId), wrappers)
     }
 
-    private fun writeFunction(fn: RdmaFunctionInfo): String {
+    private fun writeFunction(fn: RdmaFunctionInfo, entry: String): String {
         val sb = StringBuilder()
         val params = fn.parameters.mapIndexed { i, p ->
-            "${RdmaDefaultSupport.raw(i)}: ${kotlinType(p.type)}"
+            "${RdmaDefaultSupport.raw(i)}: ${RdmaDefaultSupport.jvmRawType(kotlinType(p.type), RdmaDefaultSupport.nullablePlaceholder(p))}"
         }.toMutableList()
         params.add("mask: Int")
         val ret = kotlinType(fn.returnType)
-        sb.append("fun ${fn.name}_rdma_default(${params.joinToString(", ")}): $ret {\n")
+        sb.append("fun $entry(${params.joinToString(", ")}): $ret {\n")
         fn.parameters.forEachIndexed { i, p ->
             sb.append("    val ${p.name} = ${resolveValue(p, i)}\n")
         }
@@ -86,15 +79,15 @@ class RdmaDefaultWrapperGenerator(
         return sb.toString()
     }
 
-    private fun writeMethod(cls: RdmaClassInfo, m: io.github.dendygrobovshik.kardman.types.MethodInfo): String {
+    private fun writeMethod(cls: RdmaClassInfo, m: io.github.dendygrobovshik.kardman.types.MethodInfo, entry: String): String {
         val sb = StringBuilder()
         val params = buildList {
             add("self: ${cls.qualifiedName}")
-            m.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${memberKotlinType(p)}") }
+            m.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${RdmaDefaultSupport.jvmRawType(memberKotlinType(p), RdmaDefaultSupport.nullablePlaceholder(p))}") }
             add("mask: Int")
         }
         val ret = memberKotlinType(m)
-        sb.append("fun ${cls.className}_${m.name}_rdma_default(${params.joinToString(", ")}): $ret {\n")
+        sb.append("fun $entry(${params.joinToString(", ")}): $ret {\n")
         m.parameters.forEachIndexed { i, p ->
             sb.append("    val ${p.name} = ${resolveValue(p, i)}\n")
         }
@@ -104,13 +97,13 @@ class RdmaDefaultWrapperGenerator(
         return sb.toString()
     }
 
-    private fun writeConstructor(cls: RdmaClassInfo, ctor: io.github.dendygrobovshik.kardman.types.ConstructorInfo): String {
+    private fun writeConstructor(cls: RdmaClassInfo, ctor: io.github.dendygrobovshik.kardman.types.ConstructorInfo, entry: String): String {
         val sb = StringBuilder()
         val params = buildList {
-            ctor.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${memberKotlinType(p)}") }
+            ctor.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${RdmaDefaultSupport.jvmRawType(memberKotlinType(p), RdmaDefaultSupport.nullablePlaceholder(p))}") }
             add("mask: Int")
         }
-        sb.append("fun ${cls.className}_new_rdma_default(${params.joinToString(", ")}): ${cls.qualifiedName} {\n")
+        sb.append("fun $entry(${params.joinToString(", ")}): ${cls.qualifiedName} {\n")
         ctor.parameters.forEachIndexed { i, p ->
             sb.append("    val ${p.name} = ${resolveValue(p, i)}\n")
         }
@@ -124,18 +117,18 @@ class RdmaDefaultWrapperGenerator(
     private fun resolveValue(p: RdmaParameterInfo, i: Int): String {
         val d = p.defaultValue
         return if (p.hasDefault && d != null) {
-            "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.raw(i)}"
+            "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))}"
         } else {
-            RdmaDefaultSupport.raw(i)
+            RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))
         }
     }
 
     private fun resolveValue(p: ParameterInfo, i: Int): String {
         val d = p.defaultValue
         return if (p.hasDefault && d != null) {
-            "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.raw(i)}"
+            "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))}"
         } else {
-            RdmaDefaultSupport.raw(i)
+            RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))
         }
     }
 

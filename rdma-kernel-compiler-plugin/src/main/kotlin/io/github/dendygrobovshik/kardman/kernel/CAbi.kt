@@ -15,6 +15,11 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
+import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
+import io.github.dendygrobovshik.kardman.types.RdmaEnumInfo
+import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
+
 /**
  * Shared C-ABI vocabulary for the iOS backend: symbol naming and the C type each
  * bridgeable Kotlin type maps to on both sides of the boundary.
@@ -29,15 +34,26 @@ package io.github.dendygrobovshik.kardman.kernel
  */
 object CAbi {
     /** The C symbol prefix for this module (flat C namespace needs the module id). */
-    fun prefix(moduleId: String): String = if (moduleId.isEmpty()) "rdma_" else "rdma_${moduleId}_"
+    fun prefix(moduleId: String): String = if (moduleId.isEmpty()) "rdma_" else "rdma_${moduleId.length}_${moduleId}_"
 
-    fun classCtor(moduleId: String, className: String): String =
-        prefix(moduleId) + className + "_new"
+    /** Private C/Kotlin symbols are built together. Only the JS ABI needs stable names between releases. */
+    class Names(
+        private val moduleId: String,
+        classes: List<RdmaClassInfo>,
+        functions: List<RdmaFunctionInfo>,
+        enums: List<RdmaEnumInfo>,
+    ) {
+        private val ids = (classes.map { it.qualifiedName } + functions.map { it.qualifiedName } + enums.map { it.qualifiedName })
+            .distinct().sorted().withIndex().associate { it.value to it.index }
 
-    fun classMember(moduleId: String, className: String, member: String): String =
-        prefix(moduleId) + className + "_" + member
+        fun symbol(kind: String, fqn: String, member: String = ""): String {
+            val suffix = if (member.isEmpty()) "" else "_" + RdmaBridgeNames.function(member)
+            return prefix(moduleId) + kind + ids.getValue(fqn) + suffix
+        }
+    }
 
-    fun topLevelFn(moduleId: String, name: String): String = prefix(moduleId) + name
+    fun widget(moduleId: String, fn: RdmaFunctionInfo): String =
+        prefix(moduleId) + "widget_" + RdmaBridgeNames.nativeId(fn.qualifiedName.substringBeforeLast('.', ""), fn.name)
 
     fun typeIdOf(moduleId: String): String = prefix(moduleId) + "typeIdOf"
 

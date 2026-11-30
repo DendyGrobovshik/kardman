@@ -51,6 +51,54 @@ class CAbiCppGeneratorTest {
     }
 
     @Test
+    fun `two packages with the same names keep separate proxies functions and widgets`() {
+        val packages = listOf("sample.left", "sample.right")
+        val classes = packages.map { pkg ->
+            RdmaClassInfo(pkg, "Item", "$pkg.Item", emptyList(), emptyList(), emptyList())
+        }
+        val functions = packages.map { pkg ->
+            RdmaFunctionInfo("greet", "$pkg.greet", "$pkg.ApiKt", false, emptyList(), RdmaTypeRef(RdmaType.UnitType))
+        }
+        val files = generate(classes, functions)
+        val bridge = files.getValue("RdmaBridge.cpp")
+        val shims = ByteArrayOutputStream()
+        CAbiKotlinGenerator("", "sample") { _, _ -> shims }.generate(classes, functions)
+        val names = CAbi.Names("", classes, functions, emptyList())
+
+        for ((i, pkg) in packages.withIndex()) {
+            assertContains(bridge, """auto pkg$i = rdmaPackageObject(rt, "RDMA_sample_${pkg.substringAfterLast('.')}")""")
+            assertContains(bridge, """pkg$i.setProperty(rt, "greet"""")
+            assertContains(bridge, """pkg$i.setProperty(rt, "rdmaZnew_Item"""")
+            assertContains(bridge, """if (className == "$pkg.Item")""")
+            assertTrue(names.symbol("class", "$pkg.Item") + "Proxy.cpp" in files)
+            val symbol = names.symbol("fn", "$pkg.greet")
+            assertContains(bridge, "$symbol(")
+            assertContains(shims.toString("UTF-8"), """rdmaRegisterFunction("$symbol", staticCFunction(::$symbol))""")
+        }
+
+        val widgetFiles = mutableMapOf<String, ByteArrayOutputStream>()
+        val write: (String, String) -> ByteArrayOutputStream = { name, _ ->
+            ByteArrayOutputStream().also { widgetFiles[name] = it }
+        }
+        val widgets = functions.mapIndexed { i, fn ->
+            fn.copy(composable = true, parameters = listOf(
+                RdmaParameterInfo("item", RdmaTypeRef(RdmaType.Ref(classes[i].qualifiedName))),
+            ))
+        }
+        CAbiWidgetGenerator(write, write).generate(widgets)
+        for ((i, widget) in widgets.withIndex()) {
+            val cpp = widgetFiles.getValue("RdmaWidgetBridge.cpp").toString("UTF-8")
+            assertContains(cpp, """pkg$i.setProperty(rt, "rdmaZwidget_greet"""")
+            val symbol = CAbi.widget("", widget)
+            assertContains(cpp, "$symbol(")
+            val entries = widgetFiles.getValue("RdmaWidgetEntries_$i.kt").toString("UTF-8")
+            assertContains(entries, "staticCFunction(::$symbol)")
+            assertContains(entries, "import ${classes[i].qualifiedName}\n")
+            assertFalse(entries.contains("import ${classes[1 - i].qualifiedName}\n"))
+        }
+    }
+
+    @Test
     fun `C ABI header does not use Kotlin parameter names that are C keywords`() {
         val fn = RdmaFunctionInfo(
             name = "pick",
@@ -64,7 +112,7 @@ class CAbiCppGeneratorTest {
             returnType = RdmaTypeRef(RdmaType.Primitive("kotlin.Int")),
         )
         val header = generate(emptyList(), listOf(fn)).entries.first { it.key.startsWith("RdmaCAbi") && it.key.endsWith(".h") }.value
-        assertContains(header, "inline int32_t rdma_pick(int32_t a0, int32_t a1)")
+        assertContains(header, "inline int32_t rdma_fn0(int32_t a0, int32_t a1)")
         assertContains(header, "return fn(a0, a1);")
     }
 
@@ -83,10 +131,10 @@ class CAbiCppGeneratorTest {
         )
         val generated = generate(emptyList(), listOf(fn))
         val bridge = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
-        assertContains(bridge, "static jsi::Value rdma_suspend_computeSum(")
+        assertContains(bridge, "static jsi::Value js_rdma_async0(")
         assertContains(bridge, "rdmaRegisterSuspendResultType(completionId, \"kotlin.Int\")")
-        assertContains(bridge, "rdma_computeSumAsync(completionId, cpp_a)")
-        assertContains(bridge, """PropNameID::forAscii(rt, "_computeSumAsync")""")
+        assertContains(bridge, "rdma_async0(completionId, cpp_a)")
+        assertContains(bridge, """PropNameID::forAscii(rt, "rdmaZasync_computeSum")""")
     }
 
     @Test
@@ -100,13 +148,13 @@ class CAbiCppGeneratorTest {
         )
         val generated = generate(listOf(service), emptyList())
         val bridge = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
-        assertContains(bridge, "static jsi::Value rdma_suspend_SuspendService_fetch(")
+        assertContains(bridge, "static jsi::Value js_rdma_asyncMethod0_fetch(")
         assertContains(bridge, "rdmaRegisterSuspendResultType(completionId, \"kotlin.String\")")
-        assertContains(bridge, """PropNameID::forAscii(rt, "_SuspendService_fetchAsync")""")
+        assertContains(bridge, """PropNameID::forAscii(rt, "rdmaZasyncMethod_SuspendServiceZsfetch")""")
 
         // The suspend method must not be emitted as a synchronous C-ABI wrapper.
         val header = generated["RdmaCAbi.h"] ?: error("RdmaCAbi.h not generated")
-        assertFalse(header.contains("rdma_SuspendService_fetch("), "suspend method should not get a sync C-ABI wrapper")
+        assertFalse(header.contains("rdma_method0_fetch("), "suspend method should not get a sync C-ABI wrapper")
     }
 
     @Test
@@ -131,7 +179,7 @@ class CAbiCppGeneratorTest {
         assertContains(bridge, "cpp_a = (int32_t)args[0].getNumber();")
         // `b` is defaulted: zero-init + guarded extraction + mask.
         assertContains(bridge, "mask |= (1 << 1);")
-        assertContains(bridge, "rdma_addWithDefaults(cpp_a, cpp_b, mask)")
+        assertContains(bridge, "rdma_fn0(cpp_a, cpp_b, mask)")
     }
 
     @Test
@@ -148,13 +196,13 @@ class CAbiCppGeneratorTest {
             properties = listOf(PropertyInfo("status", "kotlin.String", isMutable = true)),
         )
         val generated = generate(listOf(device), emptyList())
-        val cpp = generated["DeviceProxy.cpp"] ?: error("DeviceProxy.cpp not generated")
+        val cpp = generated["rdma_class0Proxy.cpp"] ?: error("rdma_class0Proxy.cpp not generated")
 
         // The setter lives on the shared class prototype (docs/design/runtime_rework.md §3.7) …
-        val register = cpp.substringAfter("registerDeviceBridge(").substringBefore("createDeviceInstance(")
-        assertContains(register, """proto.setProperty(rt, "setStatus"""")
+        val register = cpp.substringAfter("registerrdma_class0Bridge(").substringBefore("createrdma_class0Instance(")
+        assertContains(register, """proto.setProperty(rt, "rdmaZset_status"""")
         // … and both the rehydration path and the constructor path create proxies from it.
-        val wrapper = cpp.substringAfter("jsi::Object createDeviceWrapper(")
-        assertContains(wrapper, "jsi::Object::create(rt, jsi::Value(rt, *g_DeviceProto))")
+        val wrapper = cpp.substringAfter("jsi::Object createrdma_class0Wrapper(")
+        assertContains(wrapper, "jsi::Object::create(rt, jsi::Value(rt, *g_rdma_class0Proto))")
     }
 }

@@ -308,9 +308,9 @@ fun rdma_listCreate(handles: CPointer<LongVar>?, count: Int): COpaquePointer {
     return list.handle()
 }
 
-fun rdma_listSubList(listHandle: COpaquePointer, from: Int, to: Int): COpaquePointer? {
-    @Suppress("UNCHECKED_CAST")
-    return (listHandle.obj<Any>() as MutableList<Any?>).subList(from, to).handle()
+@Suppress("UNCHECKED_CAST")
+fun rdma_listSubList(listHandle: COpaquePointer, from: Int, to: Int): COpaquePointer? = rdmaCaptureError(null) {
+    (listHandle.obj<Any>() as List<Any?>).subList(from, to).handle()
 }
 
 fun rdma_listToString(listHandle: COpaquePointer): CPointer<ByteVar>? =
@@ -421,6 +421,24 @@ fun rdma_mapKeysToList(mapHandle: COpaquePointer): COpaquePointer =
 
 fun rdma_mapValuesToList(mapHandle: COpaquePointer): COpaquePointer =
     ArrayList<Any?>(mapHandle.obj<Map<Any?, Any?>>().values).handle()
+
+// Keep each key and its value together; independently copied map views may have different orders.
+fun rdma_mapEntriesToList(mapHandle: COpaquePointer): COpaquePointer? = rdmaCaptureError(null) {
+    val map = mapHandle.obj<Map<Any?, Any?>>()
+    val flat = ArrayList<Any?>(map.size * 2)
+    for ((key, value) in map) {
+        flat.add(key)
+        flat.add(value)
+    }
+    flat.handle()
+}
+
+fun rdma_mapContainsEntry(mapHandle: COpaquePointer, keyHandle: COpaquePointer?, valueHandle: COpaquePointer?): Boolean =
+    rdmaCaptureError(false) {
+        val map = mapHandle.obj<Map<Any?, Any?>>()
+        val key = keyHandle?.obj<Any>()
+        map.containsKey(key) && map[key] == valueHandle?.obj<Any>()
+    }
 
 // `MutableMap.remove(key, value)`: removes the entry only when the key maps to an equal value.
 fun rdma_mapRemoveKV(mapHandle: COpaquePointer, keyHandle: COpaquePointer?, valueHandle: COpaquePointer?): Boolean {
@@ -699,8 +717,10 @@ private val _register = run {
     rdmaRegisterFunction("rdma_emptyMap", staticCFunction(::rdma_emptyMap))
     rdmaRegisterFunction("rdma_clearStringArena", staticCFunction(::rdma_clearStringArena))
     rdmaRegisterFunction("rdma_installSlot", staticCFunction(::rdma_installSlot))
+    rdmaRegisterFunction("rdma_mapEntriesToList", staticCFunction(::rdma_mapEntriesToList))
     rdmaRegisterFunction("rdma_mapKeysToList", staticCFunction(::rdma_mapKeysToList))
     rdmaRegisterFunction("rdma_mapValuesToList", staticCFunction(::rdma_mapValuesToList))
+    rdmaRegisterFunction("rdma_mapContainsEntry", staticCFunction(::rdma_mapContainsEntry))
     rdmaRegisterFunction("rdma_mapRemoveKV", staticCFunction(::rdma_mapRemoveKV))
     rdmaRegisterFunction("rdma_mapCreate", staticCFunction(::rdma_mapCreate))
     rdmaRegisterFunction("rdma_composer_startRestartGroup", staticCFunction(::rdma_composer_startRestartGroup))

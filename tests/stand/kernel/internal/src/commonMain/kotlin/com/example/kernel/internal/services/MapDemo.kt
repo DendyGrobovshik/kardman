@@ -34,3 +34,12 @@ fun mapValue(map: Map<String, String>, key: String): String? = map[key]
 fun putMapValue(map: Map<String, String>, key: String, value: String) {
     (map as MutableMap<String, String>)[key] = value
 }
+
+/** Entry traversal is the source of key/value pairs, even when a map supplies its own value order. */
+@RDMA
+fun entryProbeMap(): Map<String, Double> {
+    val items = linkedMapOf("first" to 1.5, "second" to 1.5, "last" to 2.5)
+    return object : Map<String, Double> by items {
+        override val values: Collection<Double> get() = items.values.reversed()
+    }
+}

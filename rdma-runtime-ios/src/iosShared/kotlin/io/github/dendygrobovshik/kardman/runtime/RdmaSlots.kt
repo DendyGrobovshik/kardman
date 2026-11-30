@@ -51,7 +51,7 @@ object RdmaSlots {
             val current = state.value
             val next = State(current.setters + (fqn to setter), current.installed)
             if (state.compareAndSet(current, next)) {
-                current.installed[fqn]?.let(setter)
+                refreshCell(fqn)
                 return
             }
         }
@@ -61,12 +61,21 @@ object RdmaSlots {
     fun install(fqn: String, blockId: Long): Long {
         while (true) {
             val current = state.value
-            val next = State(current.setters, current.installed + (fqn to blockId))
+            val installed = if (blockId == 0L) current.installed - fqn else current.installed + (fqn to blockId)
+            val next = State(current.setters, installed)
             if (state.compareAndSet(current, next)) {
-                current.setters[fqn]?.invoke(blockId)
+                refreshCell(fqn)
                 return current.installed[fqn] ?: 0L
             }
         }
+    }
+
+    /** Registration can race an install or clear; the last cell write must describe the current state. */
+    private fun refreshCell(fqn: String) {
+        do {
+            val snapshot = state.value
+            snapshot.setters[fqn]?.invoke(snapshot.installed[fqn] ?: 0L)
+        } while (state.value !== snapshot)
     }
 
     /** Runs the hotfix [blockId] with the callable's arguments, or returns [fallthrough]. */

@@ -28,12 +28,12 @@ void initRdmaRuntime(facebook::rdma::HostContext ctx);
 
 // Evaluates a JS asset/script on the Hermes thread. Fire-and-forget: the result
 // is logged; errors are caught and logged. Runs only on the Hermes thread.
-void evalJavaScript(const std::string& code);
+bool evalJavaScript(const std::string& code);
 
 // Evaluates a bytecode buffer (JS source or Hermes bytecode) on the Hermes thread.
 // The buffer is retained for as long as Hermes needs it (lazy bytecode loading), so
 // callers may pass an mmap-backed buffer whose mapping is released only on destruction.
-void evalJavaScript(
+bool evalJavaScript(
     const std::shared_ptr<const facebook::jsi::Buffer>& buffer,
     const std::string& sourceURL);
 

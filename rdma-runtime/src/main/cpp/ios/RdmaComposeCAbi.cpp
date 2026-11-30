@@ -22,6 +22,7 @@
 #include "RdmaVtable.h"
 #include "RdmaLog.h"
 #include "RdmaBlocks.h"
+#include "RdmaComponents.h"
 #include "RdmaIdentity.h"
 #include "RdmaTrace.h"
 
@@ -832,42 +833,9 @@ void invokeScopeBlock1(jsi::Runtime& rt, int64_t blockId, int32_t changed, int32
 
 // ------------------------------------------------------------- components
 
-namespace {
-struct ComponentRegistry {
-    std::mutex mutex;
-    std::unordered_map<std::string, int64_t> ids; // name -> retained block
-};
-ComponentRegistry& componentRegistry() {
-    static ComponentRegistry r;
-    return r;
-}
-using ComponentsChangedFn = void (*)();
-} // namespace
-
-int64_t rdmaComponentBlockCAbi(const std::string& name) {
-    auto& reg = componentRegistry();
-    std::lock_guard<std::mutex> lk(reg.mutex);
-    auto it = reg.ids.find(name);
-    return it == reg.ids.end() ? 0 : it->second;
-}
-
-static void registerComponentBlock(jsi::Runtime& rt, const std::string& name, const std::string& paramDescs,
-                                   const jsi::Function& fn, const std::string& pluginId) {
-    int64_t id = rdmaBlockRegisterPlugin(rt, fn, pluginId);
-    rdmaBlockSetParamDescs(id, paramDescs);
-    rdmaBlockRetain(id);
-    int64_t old = 0;
-    {
-        auto& reg = componentRegistry();
-        std::lock_guard<std::mutex> lk(reg.mutex);
-        auto it = reg.ids.find(name);
-        if (it != reg.ids.end()) old = it->second;
-        reg.ids[name] = id;
-    }
-    if (old) rdmaBlockRelease(old);
-    // Hosts that want new code at once (not at the next appearance) key on this.
+void rdmaNotifyComponentsChanged() {
     g_contentVersion.fetch_add(1, std::memory_order_release);
-    LOGI("Component registered: %s", name.c_str());
+    using ComponentsChangedFn = void (*)();
     static auto changed = (ComponentsChangedFn)rdma_lookupFunction("rdma_onComponentsChanged");
     if (changed) changed();
 }
@@ -882,8 +850,12 @@ void invokeComponentCAbi(jsi::Runtime& rt, int64_t blockId, void* argsHandle) {
     }
     std::vector<std::string> descs = rdmaBlockParamDescs(blockId);
     std::vector<jsi::Value> callArgs;
+    const int32_t n = argsHandle ? rdma_arraySize(argsHandle) : 0;
+    if (!rdmaCheckComponentArity(blockId, descs.size(), n)) {
+        if (argsHandle) rdma_disposeStableRef(argsHandle);
+        return;
+    }
     if (argsHandle) {
-        int32_t n = rdma_arraySize(argsHandle);
         for (int32_t i = 0; i < n; i++) {
             void* elem = rdma_arrayGet(argsHandle, i);
             const bool typed = (size_t)i < descs.size() && !descs[(size_t)i].empty();
@@ -1080,18 +1052,7 @@ void rdmaInstallUncaughtHandlerCAbi() {
 void installRdmaComposeBridge(jsi::Runtime& rt, HostContext ctx) {
     jsi::Object rdma(rt);
 
-    auto registerComponentFn = jsi::Function::createFromHostFunction(
-        rt, jsi::PropNameID::forAscii(rt, "registerComponent"), 4,
-        [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-            if (count < 3 || !args[0].isString() || !args[2].isObject() || !args[2].asObject(r).isFunction(r)) {
-                throw jsi::JSError(r, "registerComponent(name, paramDescs, content, pluginId): bad arguments");
-            }
-            std::string descs = args[1].isString() ? args[1].getString(r).utf8(r) : "";
-            std::string pid = (count > 3 && args[3].isString()) ? args[3].getString(r).utf8(r) : "";
-            registerComponentBlock(r, args[0].getString(r).utf8(r), descs, args[2].asObject(r).asFunction(r), pid);
-            return jsi::Value::undefined();
-        });
-    rdma.setProperty(rt, "registerComponent", std::move(registerComponentFn));
+    rdmaInstallComponentFunctions(rt, rdma);
 
     auto setEmptyFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "setComposerEmpty"), 1,
@@ -1238,7 +1199,8 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext ctx) {
     auto installSlotFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "installSlot"), 2,
         [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-            if (count < 2 || !args[0].isString() || !args[1].isObject() || !args[1].asObject(r).isFunction(r)) {
+            if (count < 2 || !args[0].isString() || (!args[1].isNull() &&
+                    (!args[1].isObject() || !args[1].asObject(r).isFunction(r)))) {
                 return jsi::Value(false);
             }
             using InstallFn = int64_t (*)(const char*, int64_t);
@@ -1246,9 +1208,11 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext ctx) {
             if (!install) install = (InstallFn)rdma_lookupFunction("rdma_installSlot");
             if (!install) return jsi::Value(false);
             std::string fqn = args[0].getString(r).utf8(r);
-            int64_t id = rdmaBlockRegisterExplicit(
-                std::make_shared<jsi::Function>(args[1].asObject(r).asFunction(r)), "hotfix");
-            rdmaBlockRetain(id);
+            int64_t id = 0;
+            if (!args[1].isNull()) {
+                id = rdmaBlockRegisterExplicit(std::make_shared<jsi::Function>(args[1].asObject(r).asFunction(r)), "hotfix");
+                rdmaBlockRetain(id);
+            }
             int64_t previous = install(fqn.c_str(), id);
             if (previous != 0) rdmaBlockRelease(previous);
             return jsi::Value(true);
@@ -1489,7 +1453,7 @@ void rdma_nativeInvokeScopeBlock1(int64_t blockId, int32_t changed, int32_t p1) 
 }
 
 int64_t rdma_componentBlock(const char* name) {
-    return name ? facebook::rdma::rdmaComponentBlockCAbi(name) : 0;
+    return name ? facebook::rdma::rdmaComponentBlock(name) : 0;
 }
 
 void rdma_nativeInvokeComponent(int64_t blockId, void* argsHandle) {

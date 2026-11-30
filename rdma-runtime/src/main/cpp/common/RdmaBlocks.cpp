@@ -27,6 +27,7 @@ namespace {
 struct Entry {
     std::shared_ptr<jsi::Function> fn; // touched on the JS thread only
     std::string pluginId;
+    std::string componentName;
     std::vector<std::string> paramDescs;
     std::string resultDesc; // "" = no result (Unit): invocations are fire-and-forget
     int holders = 0;
@@ -79,6 +80,27 @@ int64_t rdmaBlockRegisterPlugin(jsi::Runtime& rt, const jsi::Function& fn, const
     }
     fn.setProperty(rt, kIdProp, jsi::Value((double)id));
     return id;
+}
+
+// A registration owns independent descriptors and one retain, even if two generations or
+// two names use the same function object. Old compositions can keep the previous ID alive.
+int64_t rdmaBlockRegisterComponent(jsi::Runtime& rt, const jsi::Function& fn,
+                                   const std::string& owner, const std::string& name) {
+    Entry entry;
+    entry.fn = std::make_shared<jsi::Function>(jsi::Value(rt, fn).getObject(rt).getFunction(rt));
+    entry.pluginId = owner;
+    entry.componentName = name;
+    entry.holders = 1;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    int64_t id = g_nextId++;
+    g_blocks.emplace(id, std::move(entry));
+    return id;
+}
+
+std::string rdmaBlockComponentName(int64_t id) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    auto it = g_blocks.find(id);
+    return it == g_blocks.end() ? "" : it->second.componentName;
 }
 
 int64_t rdmaBlockRegisterExplicit(std::shared_ptr<jsi::Function> fn, const std::string& pluginId) {

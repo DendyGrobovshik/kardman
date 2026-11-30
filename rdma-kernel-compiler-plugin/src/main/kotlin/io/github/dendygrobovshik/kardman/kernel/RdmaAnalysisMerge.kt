@@ -33,11 +33,21 @@ object RdmaAnalysisMerge {
         val byFqn = LinkedHashMap<String, MutableList<io.github.dendygrobovshik.kardman.types.RdmaDeclaration>>()
         for (a in analyses) for (d in a.declarations) byFqn.getOrPut(d.fqn) { mutableListOf() } += d
         val declarations = byFqn.values.map { variants ->
-            val base = variants.first()
+            // A private property can share a Kotlin name with an exported function.
+            // Keep the boundary declaration when folding both into the same FQN.
+            val base = variants.firstOrNull { it.isRdma } ?: variants.first()
+            val results = variants
+                .filter { it.isRdma && it.kind == base.kind && it.signature != null }
+                .map { it.returnType }
+                .distinct()
+            require(results.size <= 1) {
+                "${base.fqn}: platform analyses disagree on the return type: ${results.joinToString { it ?: "<missing>" }}"
+            }
             if (variants.size == 1) base
             else base.copy(
                 hash = RdmaContentHasher.sha256(variants.joinToString("|") { it.hash }),
                 emulatable = variants.all { it.emulatable },
+                classPolyfill = variants.firstOrNull { it.classPolyfill?.blocker != null }?.classPolyfill ?: base.classPolyfill,
                 nativeRefs = variants.flatMap { it.nativeRefs }.distinct().sorted(),
             )
         }
@@ -46,6 +56,7 @@ object RdmaAnalysisMerge {
             declarations = declarations,
             uses = analyses.flatMap { it.uses }.distinct(),
             polyfills = analyses.flatMap { it.polyfills }.distinctBy { it.target },
+            bridgeFunctions = analyses.flatMap { it.bridgeFunctions }.distinctBy { it.fqn },
         )
     }
 }

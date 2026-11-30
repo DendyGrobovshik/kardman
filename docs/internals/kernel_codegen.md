@@ -59,10 +59,10 @@ Everything goes to `<module>/build/generated/rdma/`:
 
 | File | Content |
 |---|---|
-| `{Class}Proxy.h/cpp` | the class's prototype (methods, getters, setters as host functions) and wrapper creation |
+| `{classId}Proxy.h/cpp` | the class's prototype (methods, getters, setters as host functions) and wrapper creation |
 | `RdmaJniCache_<mod>.h/cpp` | `jclass`/`jmethodID`s, looked up once at init |
-| `RdmaBridge_<mod>.h/cpp` | `installUserBridge`: constructors, functions, statics, enums on `RDMA`; `typeIdOf`-based wrapping; `createWithOverrides` |
-| `RdmaWidgetBridge_<mod>.h/cpp` | one host function per widget (`RDMA.compose<Name>`) |
+| `RdmaBridge_<mod>.h/cpp` | `installUserBridge`: constructors, functions, statics and enums on the declaring package object; `typeIdOf`-based wrapping; `createWithOverrides` |
+| `RdmaWidgetBridge_<mod>.h/cpp` | one host function per widget (`pkg.rdmaZwidget_<Name>`) |
 | `RdmaComposerProxy.h/cpp` | the Composer proxy — framework-owned, compiled into the runtime, not the app |
 
 Generators: `CppGenerator`, `RdmaWidgetGenerator`, `RdmaComposerProxyGenerator`.
@@ -74,10 +74,10 @@ through a function-pointer registry ([bridges.md](bridges.md#the-function-regist
 
 | File | Content |
 |---|---|
-| `capi/kotlin/RdmaCAbi_<mod>.kt` | C-compatible functions `rdma_<mod>_<Class>_<member>`, `typeIdOf`, `setVtable`, registered at startup |
+| `capi/kotlin/RdmaCAbi_<mod>.kt` | C-compatible functions with module-local declaration IDs, `typeIdOf`, `setVtable`, registered at startup |
 | `capi/cpp/RdmaCAbi_<mod>.h` | inline C++ wrappers that call the registered functions by name |
-| `capi/kotlin/RdmaWidgetEntries_<mod>.kt` | widget entry stubs and lambda helpers |
-| `capi/cpp/RdmaWidgetBridge_<mod>.h/cpp`, `{Class}Proxy.*`, `RdmaBridge_<mod>.*` | as for JNI, with C ABI leaves |
+| `capi/kotlin/RdmaWidgetEntries_<mod>_<index>.kt` | widget entry stubs and lambda helpers |
+| `capi/cpp/RdmaWidgetBridge_<mod>.h/cpp`, `{classId}Proxy.*`, `RdmaBridge_<mod>.*` | as for JNI, with C ABI leaves |
 
 Generators: `CAbiCppGenerator`, `CAbiKotlinGenerator`, `CAbiWidgetGenerator`,
 `CAbiComposerProxyGenerator`. Differences from JNI: a `String` crosses as `const char*`;
@@ -90,8 +90,8 @@ A widget is called from C++ with plugin arguments. The entry converts them (bloc
 remembered lambdas, raw values into parameters, defaults through a mask) and calls the
 widget.
 
-- **Android**: `widget-kotlin/RdmaWidgetEntries_<mod>.kt` declares one `@Composable
-  compose<Name>(…)` per widget; the app compiles it, so the Compose compiler lowers it,
+- **Android**: `widget-kotlin/RdmaWidgetEntries_<mod>_<index>.kt` declares a `@Composable` entry
+  for each widget in its source facade. The app compiles it, so the Compose compiler lowers it,
   and C++ calls it through JNI with the current composer. A primitive parameter crosses
   unboxed; lambda lists cross as lists of block ids.
 - **iOS**: a widget entry must call the *lowered* widget with an explicit composer, which
@@ -108,15 +108,15 @@ widget.
 
 ## Default parameters
 
-A function with defaults gets a wrapper `<name>_rdma_default(args…, mask)`
+A function with defaults gets a build-local wrapper taking `(args…, mask)`
 (`RdmaDefaultWrapperGenerator`, in `widget-kotlin/`) that re-materializes each default
 whose mask bit is set. The bridge sets a bit for every argument that is missing or
 `undefined`. Function types in wrappers are rendered as Kotlin function types.
 
 ## `suspend`
 
-Each `suspend` function gets a plain `_<name>Async(completionId, args…)` wrapper
-(`widget-kotlin/RdmaSuspendBridge.kt`) that launches the call and completes the plugin's
+Each `suspend` function gets a build-local wrapper taking `(completionId, args…)`
+in the generated suspend bridge that launches the call and completes the plugin's
 continuation. See [suspend.md](suspend.md).
 
 ## Several kernel modules in one app

@@ -17,6 +17,7 @@ package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.Changelog
 import io.github.dendygrobovshik.kardman.types.ChangelogChange
+import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 
 /**
@@ -28,8 +29,7 @@ import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
  *  - for a user module — a **warning**: the release passes and we back the user up by serving an
  *    `R` polyfill for the removed symbol.
  *
- * Private helpers and class members are exempt: they are not public API (helpers are removable
- * freely, members are covered by their enclosing class's deprecation).
+ * Members of a retained class are checked separately against its exported bridge surface.
  */
 object RdmaRemovalPolicy {
 
@@ -69,6 +69,30 @@ object RdmaRemovalPolicy {
             }
         }
         return Report(errors, warnings)
+    }
+
+    /**
+     * A surviving class keeps its existing proxy. R currently restores a whole removed class,
+     * so individual members need to remain available on the proxy for already built plugins.
+     */
+    fun removedClassMembers(previous: RdmaClassInfo, current: RdmaClassInfo): List<String> {
+        val missing = previous.bridgeMembers() - current.bridgeMembers()
+        return missing.sorted().map { member ->
+            "${previous.qualifiedName}: removed $member from a retained @RDMA class. " +
+                "Keep a compatible deprecated member for existing plugins."
+        }
+    }
+
+    private fun RdmaClassInfo.bridgeMembers(): Set<String> = buildSet {
+        methods.forEach {
+            val kind = if (it.isSuspend) "suspend method" else "method"
+            add("$kind ${it.name}")
+        }
+        properties.forEach {
+            add("getter for ${it.name}")
+            if (it.isMutable) add("setter for ${it.name}")
+        }
+        statics.forEach { add("companion getter for ${it.name}") }
     }
 
     /**

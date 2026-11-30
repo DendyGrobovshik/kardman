@@ -184,14 +184,16 @@ wants it can build it on top.
 The changelog's compatibility signal is a whole-declaration hash, which cannot tell a
 *compatible* parameter-list change from a *breaking* one. The release pipeline therefore
 runs a structural **signature check** on every `@RDMA` callable (function, method,
-constructor), diffing the ordered parameter list `(name, type, hasDefault)` against the
-committed baseline:
+constructor). It compares the ordered parameter list `(name, type, hasDefault)` and
+the result type against the committed baseline in `rdma_signatures.json`. Result types
+include nullability and nested type arguments.
 
 | Change | Verdict |
 |---|---|
 | identical list (body / default *value* changed) | ✅ compatible — normal `modify` → `F` / bake |
 | appended one or more **trailing defaulted** parameters | ✅ compatible — old callers pass fewer arguments; the runtime fills the default |
 | reorder / remove / rename / retype a parameter | ❌ release rejected |
+| change the result type, including its nullability or a nested type argument | ❌ static, dynamic and hotfix releases rejected |
 | insert a parameter before the end | ❌ release rejected |
 | add a **required** (non-defaulted) parameter | ❌ release rejected |
 
@@ -370,7 +372,7 @@ Soft mandatory: while the symbol is in `R`, the client works and receives a noti
   built for toolchain generation `G`. Built for every supported host, **once per distinct native
   state** of the module: hosts whose native code of the module is the same share one bundle.
 - **`R(module, G)`** — removed symbols (re-provide); one bundle per release that removed symbols,
-  all of them served.
+  indexed by removal version and the public symbols the bundle restores.
 - **plugin bundle** — the code of a specific plugin.
 
 Every bundle is **content-addressed** — stored under the hash of its content, immutable, so
@@ -382,15 +384,29 @@ and check the hash and the signature of every downloaded bundle before staging i
 
 ### 8.2 Reconciliation protocol (re-sync)
 
+A host-only `/resync` sends `hostVersion` and `hostGeneration` with no `pluginId`.
+The response's `forward` map contains the current F hash for each eligible native module,
+including when there are no plugins. A host may supply its actual `hostModules` list.
+Without it the store uses the modules recorded by H. A module introduced after H is
+delivered when a selected plugin needs it. Its hash then appears in the plugin response’s
+`forward` map and dependency list. A previous F can be superseded by a smaller F or
+by a signed reset bundle. Applying it restores the native package members and clears the
+native slots for withdrawn overrides. Reapplying the current F preserves its instances.
+
 The client keeps `(id → version)` of loaded plugins and reconciles: **on screen open** and **periodically** (e.g. once a minute) it sends the store `(id, version, builtAgainstKernel, hostVersion, hostGeneration)`. For each `id` the store resolves the **newest version with `minHost ≤ H` and
 `builtAgainstToolchain == G` whose polyfills it has**: a version needs `F(module, H, G)` for
 each module it uses that changed after `H` up to the kernel the version was built against, and
-that `F` must be at least that recent (`polyfills.json`). A version whose polyfill is missing —
+that `F` must be at least that recent (`polyfills.json`). The store checks the candidate's
+used symbols against the native manifest at H. Each removed symbol absent from that manifest
+requires the retained R that implements it for G. The same check runs for new installations
+and current plugin versions. A version whose polyfill is missing —
 not built for this host or generation — is skipped, so a host never gets a plugin it cannot run. Then:
 
 - no such version → the plugin is **unavailable** on this host;
 - the newest compatible is newer than the current → the store replies "here's the right version + hash + polyfills + severity";
-- the newest compatible equals the current → "current".
+- the newest compatible equals the current → "current", with its dependencies;
+- a broken installation with a runnable replacement receives that replacement as mandatory;
+- an installed broken release with no runnable replacement receives a refusal.
 
 The client downloads the new, cleans up the old. Critical updates are forced right here, immediately.
 

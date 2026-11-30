@@ -147,6 +147,14 @@ that calls a platform SDK or a JVM/Native-only library cannot run as a polyfill 
 manual `@Polyfill` for it or ship it with an app update. New widgets cannot be polyfilled
 yet.
 
+For a newly added concrete class, F can install its factory, property accessors, methods and
+companion getters on an older host. The class must have a single primary constructor. Its
+public arguments, properties and results can use `String`, `Boolean`, `Int`, `Float`, `Double`
+or `Unit`, including nullable forms. Defaults need their source expressions. Enums cross the
+bridge by entry name. Open classes, subclasses of a bridged class, singleton objects, suspend
+methods and members requiring other wire conversions need a static release. Changes to an
+existing class still require a static release.
+
 A hotfix must not split kernel state between the native and the polyfill; see
 [how_to_write_kernel.md](how_to_write_kernel.md#state).
 
@@ -162,6 +170,15 @@ may still call it:
 - in an `internal` module the release is rejected;
 - in a user module it is a warning, and an `R` polyfill keeps the symbol working for old
   plugins.
+
+Restoring a removed class with R uses the same class ABI as F and the source snapshot saved
+at its last release. When the class cannot run in JS or its snapshot lacks the class ABI,
+release preparation reports the class. Deprecate it and migrate callers before removal.
+
+When an exported class stays in the API, keep its released methods, property accessors
+and companion getters available to already built plugins. You can deprecate a member
+and delegate it to replacement code. The release rejects removal of an individual member
+because R restores whole classes.
 
 A removed name can never be reused.
 

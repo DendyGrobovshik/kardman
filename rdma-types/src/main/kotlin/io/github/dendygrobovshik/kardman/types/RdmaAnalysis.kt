@@ -91,6 +91,11 @@ data class RdmaDeclaration(
     val runtimeLocal: Boolean = false,
     /** A class declared as `object` (its properties are module state, §6.6). */
     val isObject: Boolean = false,
+    val classPolyfill: RdmaClassPolyfill? = null,
+    /** Top-level class whose source and public ABI include this nested declaration. */
+    val polyfillOwner: String? = null,
+    /** Declared Kotlin result of an exported function or method, including type arguments and nullability. */
+    val returnType: String? = null,
 )
 
 /** A single callable parameter as seen by the release-time signature classifier. */
@@ -101,7 +106,9 @@ data class RdmaParameterSignature(
     val hasDefault: Boolean = false,
     /** Source text of the default expression (used to fill a masked parameter in a polyfill). */
     val defaultValue: String? = null,
-)
+) {
+    fun toSignatureEntry() = RdmaSignatureEntry(name, type, hasDefault)
+}
 
 /**
  * The lean, committed form of a callable parameter written to `rdma_signatures.json`.
@@ -148,6 +155,25 @@ data class RdmaAnalysis(
     val declarations: List<RdmaDeclaration> = emptyList(),
     val uses: List<RdmaUse> = emptyList(),
     val polyfills: List<RdmaPolyfill> = emptyList(),
+    val bridgeFunctions: List<RdmaPolyfillCallable> = emptyList(),
+)
+
+/** The public class surface to restore when an older host or plugin needs a JS implementation. */
+@Serializable
+data class RdmaClassPolyfill(
+    val api: RdmaClassInfo? = null,
+    val enumApi: RdmaEnumInfo? = null,
+    val blocker: String? = null,
+)
+
+/** Ordinary top-level bridge function a polyfill may call, including functions in other modules.
+ * Scalar result types keep Kotlin overload resolution intact. Other wire values cross as dynamic.
+ */
+@Serializable
+data class RdmaPolyfillCallable(
+    val fqn: String,
+    val parameters: List<RdmaParameterSignature> = emptyList(),
+    val resultType: String = "dynamic",
 )
 
 /** The committed baseline in `versions/<moduleId>/rdma_hashes.json`. */
@@ -162,4 +188,5 @@ data class RdmaHashesFile(
 data class RdmaSignaturesFile(
     val moduleId: String,
     val signatures: Map<String, List<RdmaSignatureEntry>> = emptyMap(),
+    val returnTypes: Map<String, String> = emptyMap(),
 )

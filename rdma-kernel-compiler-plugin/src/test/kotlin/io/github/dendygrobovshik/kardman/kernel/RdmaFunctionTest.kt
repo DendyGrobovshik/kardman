@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.ConstructorInfo
 import io.github.dendygrobovshik.kardman.types.MethodInfo
 import io.github.dendygrobovshik.kardman.types.ParameterInfo
@@ -172,6 +173,8 @@ class RdmaTypeValidatorTest {
 
 class RdmaFunctionCodegenTest {
 
+    private fun id(name: String) = RdmaBridgeNames.nativeId("com.example.kernel", name)
+
     private fun person() = RdmaClassInfo(
         packageName = "com.example.kernel", className = "Person",
         qualifiedName = "com.example.kernel.Person",
@@ -207,8 +210,8 @@ class RdmaFunctionCodegenTest {
     fun `generates JNI cache entries for functions`() {
         val generated = generate(listOf(person()), listOf(forEachFn()))
         val cacheH = generated["RdmaJniCache.h"] ?: error("missing cache header")
-        assertContains(cacheH, "fn_forEach_clazz")
-        assertContains(cacheH, "fn_forEach_method")
+        assertContains(cacheH, "fn_${id("forEach")}_clazz")
+        assertContains(cacheH, "fn_${id("forEach")}_method")
 
         val cacheCpp = generated["RdmaJniCache.cpp"] ?: error("missing cache cpp")
         assertContains(cacheCpp, "GetStaticMethodID")
@@ -219,7 +222,7 @@ class RdmaFunctionCodegenTest {
     fun `generates host function for a top-level function`() {
         val generated = generate(listOf(person()), listOf(forEachFn()))
         val bridge = generated["RdmaBridge.cpp"] ?: error("missing bridge")
-        assertContains(bridge, "rdma_fn_forEach")
+        assertContains(bridge, "rdma_fn_${id("forEach")}")
         assertContains(bridge, """PropNameID::forAscii(rt, "forEach")""")
         assertContains(bridge, "CallStaticVoidMethod")
     }
@@ -243,7 +246,7 @@ class RdmaFunctionCodegenTest {
         )
         val generated = generate(listOf(person()), listOf(fn))
         val bridge = generated["RdmaBridge.cpp"] ?: error("missing bridge")
-        assertContains(bridge, "createPersonWrapper")
+        assertContains(bridge, "create${id("Person")}Wrapper")
         assertContains(bridge, "NewGlobalRef")
     }
 
@@ -276,7 +279,7 @@ class RdmaFunctionCodegenTest {
         )
         val generated = generate(listOf(person()), listOf(fn))
         val bridge = generated["RdmaBridge.cpp"] ?: error("missing bridge")
-        assertTrue(!bridge.contains("rdma_fn_Text"))
+        assertTrue(!bridge.contains("rdma_fn_${id("Text")}"))
     }
 
     @Test

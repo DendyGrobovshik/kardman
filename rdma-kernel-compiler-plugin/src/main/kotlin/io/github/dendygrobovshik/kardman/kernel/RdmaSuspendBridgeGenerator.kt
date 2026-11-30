@@ -28,55 +28,43 @@ import java.io.OutputStream
  * methods. Each wrapper launches the suspend body on the framework scope and
  * completes through `RdmaSuspend.completeResult`/`completeError`.
  *
- * The wrappers are top-level functions in a single facade (`<pkg>.RdmaSuspendBridgeKt`)
+ * The wrappers are top-level functions in one generated JVM facade per module
  * so the generated C++ glue has a single class to resolve for `GetStaticMethodID`.
  */
 class RdmaSuspendBridgeGenerator(
     private val kernelPackage: String,
+    private val moduleId: String = "",
     private val output: (String, String) -> OutputStream,
 ) {
 
     fun generate(classInfos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>) {
+        val ids = JniEntryIds(classInfos, functions)
         val suspendFunctions = functions.filter { it.suspend && !it.composable }
         val suspendMethods = classInfos.flatMap { cls ->
             cls.methods.filter { it.isSuspend }.map { cls to it }
         }
-        if (suspendFunctions.isEmpty() && suspendMethods.isEmpty()) return
-
-        val out = output("RdmaSuspendBridge.kt", "RdmaSuspendBridge.kt").bufferedWriter()
-        out.write("""@file:Suppress("unused")
-
-package $kernelPackage
-
-import io.github.dendygrobovshik.kardman.runtime.RdmaSuspend
-
-""")
-        for (fn in suspendFunctions) {
-            out.write(wrapperForFunction(fn))
-            out.write("\n")
+        val wrappers = buildList {
+            suspendFunctions.forEach { add(it.kotlinPackage to wrapperForFunction(it, ids.function(it))) }
+            suspendMethods.forEach { (cls, method) -> add(cls.packageName to wrapperForMethod(cls, method, ids.method(cls, method))) }
         }
-        for ((cls, m) in suspendMethods) {
-            out.write(wrapperForMethod(cls, m))
-            out.write("\n")
-        }
-        out.close()
+        val facade = "RdmaSuspendBridge" + if (moduleId.isEmpty()) "" else "_$moduleId"
+        writeJniFacade(output, facade, jniWrapperPackage(kernelPackage, moduleId), wrappers, listOf("io.github.dendygrobovshik.kardman.runtime.RdmaSuspend"))
     }
 
-    private fun wrapperForFunction(fn: RdmaFunctionInfo): String {
-        val wrapper = suspendWrapperName(fn.name)
+    private fun wrapperForFunction(fn: RdmaFunctionInfo, wrapper: String): String {
         val hasDefaults = fn.parameters.any { it.hasDefault }
         val declParams = buildList {
             add("completionId: Long")
-            fn.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${renderType(p.type)}") }
+            fn.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${RdmaDefaultSupport.jvmRawType(renderType(p.type), RdmaDefaultSupport.nullablePlaceholder(p))}") }
             if (hasDefaults) add("mask: Int")
         }
         val resolutions = StringBuilder()
         fn.parameters.forEachIndexed { i, p ->
             val d = p.defaultValue
             val resolved = if (p.hasDefault && d != null) {
-                "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.raw(i)}"
+                "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))}"
             } else {
-                RdmaDefaultSupport.raw(i)
+                RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))
             }
             resolutions.append("        val ${p.name} = $resolved\n")
         }
@@ -85,22 +73,21 @@ import io.github.dendygrobovshik.kardman.runtime.RdmaSuspend
         return "fun $wrapper(${declParams.joinToString(", ")}) {\n    RdmaSuspend.launch(completionId) {\n$resolutions$body    }\n}\n"
     }
 
-    private fun wrapperForMethod(cls: RdmaClassInfo, m: MethodInfo): String {
-        val wrapper = suspendWrapperName(cls, m)
+    private fun wrapperForMethod(cls: RdmaClassInfo, m: MethodInfo, wrapper: String): String {
         val hasDefaults = m.parameters.any { it.hasDefault }
         val declParams = buildList {
             add("completionId: Long")
             add("self: ${cls.qualifiedName}")
-            m.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${renderParamType(p)}") }
+            m.parameters.forEachIndexed { i, p -> add("${RdmaDefaultSupport.raw(i)}: ${RdmaDefaultSupport.jvmRawType(renderParamType(p), RdmaDefaultSupport.nullablePlaceholder(p))}") }
             if (hasDefaults) add("mask: Int")
         }
         val resolutions = StringBuilder()
         m.parameters.forEachIndexed { i, p ->
             val d = p.defaultValue
             val resolved = if (p.hasDefault && d != null) {
-                "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.raw(i)}"
+                "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else ${RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))}"
             } else {
-                RdmaDefaultSupport.raw(i)
+                RdmaDefaultSupport.jvmValue(i, RdmaDefaultSupport.nullablePlaceholder(p))
             }
             resolutions.append("        val ${p.name} = $resolved\n")
         }
@@ -113,12 +100,6 @@ import io.github.dendygrobovshik.kardman.runtime.RdmaSuspend
         "        try { RdmaSuspend.completeResult(completionId, $call) }\n" +
             "        catch (t: Throwable) { RdmaSuspend.completeError(completionId, t) }\n"
 
-    companion object {
-        fun suspendWrapperName(functionName: String): String = "_${functionName}Async"
-
-        fun suspendWrapperName(cls: RdmaClassInfo, m: MethodInfo): String =
-            "_${cls.className}_${m.name}Async"
-    }
 }
 
 private fun renderType(t: RdmaTypeRef): String {
@@ -127,7 +108,7 @@ private fun renderType(t: RdmaTypeRef): String {
         is RdmaType.Ref -> ty.fqn
         is RdmaType.ListType -> "List<${renderType(ty.element)}>"
         is RdmaType.MapType -> "Map<${renderType(ty.key)}, ${renderType(ty.value)}>"
-        is RdmaType.FunctionType -> renderFunctionType(ty)
+        is RdmaType.FunctionType -> return if (t.nullable) "(${renderFunctionType(ty)})?" else renderFunctionType(ty)
         is RdmaType.UnitType -> "Unit"
     }
     return if (t.nullable) "$base?" else base
@@ -139,6 +120,7 @@ private fun renderFunctionType(t: RdmaType.FunctionType): String {
 }
 
 private fun renderParamType(p: ParameterInfo): String {
+    p.functionType?.let { return renderType(it) }
     val base = when {
         p.isList -> "List<${renderDescriptor(p.listElementType ?: "kotlin.Any")}>"
         p.isMap -> {

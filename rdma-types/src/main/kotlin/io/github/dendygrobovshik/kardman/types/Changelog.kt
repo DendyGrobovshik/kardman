@@ -99,4 +99,6 @@ data class Changelog(
 data class RdmaSymbolSources(
     val moduleId: String,
     val sources: Map<String, String> = emptyMap(),
+    val bridgeFunctions: List<RdmaPolyfillCallable> = emptyList(),
+    val classPolyfills: Map<String, RdmaClassPolyfill> = emptyMap(),
 )

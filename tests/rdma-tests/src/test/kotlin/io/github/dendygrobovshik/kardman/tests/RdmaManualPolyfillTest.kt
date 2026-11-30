@@ -34,7 +34,7 @@ class RdmaManualPolyfillTest {
     fun `manual polyfill replaces auto materialization and binds the target name`() {
         val dir = File.createTempFile("rdma-polyfill", "").also { it.delete() }.apply { mkdirs() }
         try {
-            val src = "package a\n\nimport x\n\n@Polyfill(for = \"a.foo\")\nfun foo_polyfill(): Int = 42\n"
+            val src = "package repair\n\nimport x\n\n@Polyfill(for = \"a.foo\")\nfun foo_polyfill(): Int = 42\n"
             val file = File(dir, "Polyfills.kt")
             file.writeText(src)
 
@@ -44,17 +44,19 @@ class RdmaManualPolyfillTest {
                     RdmaDeclaration("a.foo", RdmaSymbolKind.TOP_LEVEL_FUNCTION, "h", isRdma = true),
                 ),
                 polyfills = listOf(
-                    RdmaPolyfill("a.foo", "a.foo_polyfill", RdmaSourceRange(file.path, src.indexOf("fun foo_polyfill"), src.length)),
+                    RdmaPolyfill("a.foo", "repair.foo_polyfill", RdmaSourceRange(file.path, src.indexOf("fun foo_polyfill"), src.length)),
                 ),
             )
             val result = PolyfillResult(entries = setOf("a.foo"), nodes = setOf("a.foo"))
             val files = RdmaPolyfillMaterializer.materialize(analysis, result)
 
-            assertEquals(1, files.size)
+            assertEquals(1, files.count { "fun main()" in it.content })
             val content = files[0].content
             assertTrue(content.contains("fun foo_polyfill(): Int = 42"))
-            assertTrue(content.contains("js(\"RDMA\").foo = ::foo_polyfill"))
-            assertTrue(content.contains("rdmaInstallSlot(\"") && content.contains(", ::foo_polyfill)"))
+            assertTrue(content.contains("global.RDMA_a[\"foo\"] = ::`foo_polyfill`"))
+            assertTrue(content.contains("installSlot(\"a.foo\", global.RDMA_a[\"foo\"])"))
+            assertFalse(content.contains("global.RDMA_repair"))
+            assertTrue(files.single { "fun main()" in it.content }.content.contains("`repair`.__kardmanInstallPolyfill0()"))
             assertFalse(content.contains("@Polyfill"))
             assertFalse(content.contains("fun foo(): ")) // the auto target is not emitted
         } finally {
@@ -79,7 +81,7 @@ class RdmaManualPolyfillTest {
             val snapshot = io.github.dendygrobovshik.kardman.types.RdmaSymbolSources("m", mapOf("a.removed" to "fun removed() = 0"))
             val files = RdmaPolyfillMaterializer.materializeRemoved(analysis, listOf("a.removed"), snapshot)
 
-            assertEquals(1, files.size)
+            assertEquals(1, files.count { "fun main()" in it.content })
             assertTrue(files[0].content.contains("fun removed_polyfill(): Int = 7"))
             assertFalse(files[0].content.contains("fun removed() = 0"))
         } finally {
@@ -92,7 +94,7 @@ class RdmaManualPolyfillTest {
         val analysis = RdmaAnalysis(moduleId = "m")
         val snapshot = io.github.dendygrobovshik.kardman.types.RdmaSymbolSources("m", mapOf("a.removed" to "package a\n\nfun removed() = 0"))
         val files = RdmaPolyfillMaterializer.materializeRemoved(analysis, listOf("a.removed"), snapshot)
-        assertEquals(1, files.size)
+        assertEquals(1, files.count { "fun main()" in it.content })
         assertTrue(files[0].content.contains("fun removed() = 0"))
     }
 }

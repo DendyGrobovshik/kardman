@@ -55,7 +55,6 @@ class CAbiWidgetIrGenerator(
     private val kernelPackage: String,
 ) {
     private val widgetEntriesPackage = "$kernelPackage.rdma"
-    private val prefix: String = CAbi.prefix(moduleId)
 
     private val rdmaGetCurrentComposer: IrSimpleFunctionSymbol? by lazy {
         pluginContext.referenceFunctions(
@@ -95,7 +94,7 @@ class CAbiWidgetIrGenerator(
         val byFqn = topLevel.associateBy { it.fqNameWhenAvailable?.asString() }
 
         for (fn in widgets) {
-            val stubName = prefix + "compose" + fn.name
+            val stubName = CAbi.widget(moduleId, fn)
             // The glue is compiled by the app; there the kernel widget comes from a dependency
             // in its source signature, so the C entry calls the glue's own `@Composable`
             // trampoline, which the compose compiler lowered in this compilation.
@@ -138,7 +137,7 @@ class CAbiWidgetIrGenerator(
     }
 
     private fun helperName(fn: RdmaFunctionInfo, p: WParam): String =
-        prefix + "compose" + fn.name + "_" + p.name
+        CAbi.widget(moduleId, fn) + "_arg_" + p.name
 
     private fun resolveHelpers(
         fn: RdmaFunctionInfo,

@@ -94,9 +94,11 @@ RdmaResult errorOr(RdmaResult ok) {
 
 // Reads every element of a Kotlin list into fresh handles (one state dispatch for
 // the whole read), then wraps them on the JS thread.
-jsi::Array snapshotList(jsi::Runtime& r, void* listHandle, bool stateBacked, const std::string& desc) {
+jsi::Array snapshotList(jsi::Runtime& r, void* listHandle, bool stateBacked, const std::string& desc, const std::string* oddDesc = nullptr,
+                        void* compositionRoot = nullptr) {
     std::vector<void*> handles;
-    RdmaResult res = rdmaDispatchStateOpCAbi(stateBacked, false, [listHandle, &handles]() -> RdmaResult {
+    RdmaResult res = rdmaDispatchStateOpCAbi(stateBacked, false, [listHandle, &handles, compositionRoot]() -> RdmaResult {
+        if (compositionRoot) rdma_listSize(compositionRoot);
         int32_t n = rdma_listSize(listHandle);
         handles.reserve((size_t)n);
         for (int32_t i = 0; i < n; i++) handles.push_back(rdma_listGet(listHandle, i));
@@ -107,24 +109,30 @@ jsi::Array snapshotList(jsi::Runtime& r, void* listHandle, bool stateBacked, con
         rdmaResultToJsiCAbi(r, res); // throws
     }
     jsi::Array out(r, handles.size());
-    for (size_t i = 0; i < handles.size(); i++) out.setValueAtIndex(r, i, rdmaWrapTypedHandleCAbi(r, handles[i], desc));
+    for (size_t i = 0; i < handles.size(); i++) {
+        const auto& type = oddDesc && i % 2 ? *oddDesc : desc;
+        out.setValueAtIndex(r, i, rdmaWrapTypedHandleCAbi(r, handles[i], type));
+    }
     return out;
 }
 
-// Keys or values of a Kotlin map as a fresh list handle snapshot, then its elements.
-jsi::Array snapshotMapPart(jsi::Runtime& r, void* mapHandle, bool stateBacked, bool keys, const std::string& desc) {
+// Snapshot the selected map view in one dispatch. For paired snapshots each entry contributes
+// adjacent key/value slots; converting the detached list to JS cannot observe later mutations.
+jsi::Array snapshotMapView(jsi::Runtime& r, void* mapHandle, bool stateBacked, MapViewStateCAbi::Mode mode,
+                           const std::string& keyType, const std::string& valueType) {
     void* list = nullptr;
-    RdmaResult res = rdmaDispatchStateOpCAbi(stateBacked, false, [mapHandle, keys, &list]() -> RdmaResult {
-        list = keys ? rdma_mapKeysToList(mapHandle) : rdma_mapValuesToList(mapHandle);
+    RdmaResult res = rdmaDispatchStateOpCAbi(stateBacked, false, [mapHandle, mode, &list]() -> RdmaResult {
+        switch (mode) {
+            case MapViewStateCAbi::Entries: list = rdma_mapEntriesToList(mapHandle); break;
+            case MapViewStateCAbi::Keys: list = rdma_mapKeysToList(mapHandle); break;
+            case MapViewStateCAbi::Values: list = rdma_mapValuesToList(mapHandle); break;
+        }
         return errorOr(RdmaResult::undefined());
     });
-    if (res.kind == RdmaResultKind::Error) {
-        dispose(list);
-        rdmaResultToJsiCAbi(r, res); // throws
-    }
-    jsi::Array out = snapshotList(r, list, false, desc);
-    dispose(list);
-    return out;
+    std::unique_ptr<void, decltype(&dispose)> owned(list, dispose);
+    if (res.kind == RdmaResultKind::Error) rdmaResultToJsiCAbi(r, res);
+    return snapshotList(r, list, false, mode == MapViewStateCAbi::Values ? valueType : keyType,
+                        mode == MapViewStateCAbi::Entries ? &valueType : nullptr);
 }
 
 // A temporary Kotlin list holding the elements of any JS collection argument (the
@@ -160,7 +168,8 @@ std::vector<RdmaProtoMethod> listMethods() {
         int32_t i = (int32_t)a[0].getNumber();
         void* h = st->handle;
         std::string d = st->elementType;
-        return run(r, st->stateBacked, false, [h, i, d]() -> RdmaResult {
+        return run(r, st->stateBacked, false, [st, h, i, d]() -> RdmaResult {
+            if (st->compositionRoot) rdma_listSize(st->compositionRoot->handle);
             void* e = rdma_listGet(h, i);
             return errorOr(e ? RdmaResult::hostValue(e, d) : RdmaResult::null());
         });
@@ -271,14 +280,16 @@ std::vector<RdmaProtoMethod> listMethods() {
     m.push_back({"sizeImpl", 0, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
         auto st = listOf(r, t);
         void* h = st->handle;
-        return run(r, st->stateBacked, false, [h]() -> RdmaResult {
+        return run(r, st->stateBacked, false, [st, h]() -> RdmaResult {
+            if (st->compositionRoot) rdma_listSize(st->compositionRoot->handle);
             return errorOr(RdmaResult::number((double)rdma_listSize(h)));
         });
     }});
     m.push_back({"isEmpty", 0, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
         auto st = listOf(r, t);
         void* h = st->handle;
-        return run(r, st->stateBacked, false, [h]() -> RdmaResult {
+        return run(r, st->stateBacked, false, [st, h]() -> RdmaResult {
+            if (st->compositionRoot) rdma_listSize(st->compositionRoot->handle);
             return errorOr(RdmaResult::boolean(rdma_listIsEmpty(h)));
         });
     }});
@@ -303,18 +314,27 @@ std::vector<RdmaProtoMethod> listMethods() {
     m.push_back({"subList", 2, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value* a, size_t n) -> jsi::Value {
         auto st = listOf(r, t);
         if (n < 2) throw jsi::JSError(r, "subList: range expected");
-        void* sub = rdma_listSubList(st->handle, (int32_t)a[0].getNumber(), (int32_t)a[1].getNumber());
-        checkKotlinError(r);
-        return rdmaCreateListHandleCAbi(r, sub, st->elementType, st->stateBacked);
+        auto from = (int32_t)a[0].getNumber();
+        auto to = (int32_t)a[1].getNumber();
+        void* sub = nullptr;
+        run(r, st->stateBacked, false, [st, from, to, &sub] {
+            sub = rdma_listSubList(st->handle, from, to);
+            return errorOr(RdmaResult::undefined());
+        });
+        auto view = std::make_shared<ListStateCAbi>(sub, st->elementType, st->stateBacked);
+        if (st->stateBacked) view->compositionRoot = st->compositionRoot ? st->compositionRoot : st;
+        return rdmaNewProxy(r, RdmaProtoKind::List, std::move(view));
     }});
     // One crossing for the whole list (docs/design/runtime_rework.md §3.6).
     m.push_back({"toArray", 0, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
         auto st = listOf(r, t);
-        return snapshotList(r, st->handle, st->stateBacked, st->elementType);
+        return snapshotList(r, st->handle, st->stateBacked, st->elementType, nullptr,
+                            st->compositionRoot ? st->compositionRoot->handle : nullptr);
     }});
     m.push_back({"iterator", 0, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
         auto st = listOf(r, t);
-        return rdmaSnapshotIterator(r, RdmaIterKind::List, t.getObject(r), snapshotList(r, st->handle, st->stateBacked, st->elementType));
+        return rdmaSnapshotIterator(r, RdmaIterKind::List, t.getObject(r), snapshotList(r, st->handle, st->stateBacked, st->elementType, nullptr,
+                            st->compositionRoot ? st->compositionRoot->handle : nullptr));
     }});
     m.push_back({"equals", 1, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value* a, size_t n) -> jsi::Value {
         auto st = listOf(r, t);
@@ -500,32 +520,19 @@ std::vector<RdmaProtoMethod> mapMethods() {
     }});
     m.push_back({"toString", 0, [](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
         auto st = mapOf(r, t);
-        jsi::Array flat(r, 0);
-        jsi::Array keys = snapshotMapPart(r, st->handle, st->stateBacked, true, st->keyType);
-        jsi::Array values = snapshotMapPart(r, st->handle, st->stateBacked, false, st->valueType);
+        jsi::Array flat = snapshotMapView(r, st->handle, st->stateBacked, MapViewStateCAbi::Entries, st->keyType, st->valueType);
         std::string out = "{";
         jsi::Function toStr = r.global().getPropertyAsFunction(r, "String");
-        for (size_t i = 0; i < keys.size(r) && i < values.size(r); i++) {
+        for (size_t i = 0; i < flat.size(r); i += 2) {
             if (i) out += ", ";
-            out += toStr.call(r, keys.getValueAtIndex(r, i)).getString(r).utf8(r);
+            out += toStr.call(r, flat.getValueAtIndex(r, i)).getString(r).utf8(r);
             out += "=";
-            out += toStr.call(r, values.getValueAtIndex(r, i)).getString(r).utf8(r);
+            out += toStr.call(r, flat.getValueAtIndex(r, i + 1)).getString(r).utf8(r);
         }
         out += "}";
         return jsi::String::createFromUtf8(r, out);
     }});
     return m;
-}
-
-// Key and value of a runtime entry object (made by rdmaMakeEntries), or false.
-bool entryParts(jsi::Runtime& r, const jsi::Value& x, jsi::Value& key, jsi::Value& value) {
-    if (!x.isObject()) return false;
-    jsi::Object e = x.getObject(r);
-    jsi::Value keyOf = e.getProperty(r, "$keyOf");
-    if (!keyOf.isObject() || !keyOf.getObject(r).isFunction(r)) return false;
-    key = keyOf.getObject(r).getFunction(r).callWithThis(r, e, nullptr, 0);
-    value = e.getPropertyAsFunction(r, "$valueOf").callWithThis(r, e, nullptr, 0);
-    return true;
 }
 
 std::vector<RdmaProtoMethod> viewMethods(MapViewStateCAbi::Mode mode) {
@@ -546,22 +553,12 @@ std::vector<RdmaProtoMethod> viewMethods(MapViewStateCAbi::Mode mode) {
     }});
     m.push_back({"iterator", 0, [mode](jsi::Runtime& r, const jsi::Value& t, const jsi::Value*, size_t) -> jsi::Value {
         auto st = viewOf(r, t);
-        if (mode == MapViewStateCAbi::Entries) {
-            jsi::Array keys = snapshotMapPart(r, st->handle, st->stateBacked, true, st->keyType);
-            jsi::Array values = snapshotMapPart(r, st->handle, st->stateBacked, false, st->valueType);
-            size_t n = std::min(keys.size(r), values.size(r));
-            jsi::Array flat(r, n * 2);
-            for (size_t i = 0; i < n; i++) {
-                flat.setValueAtIndex(r, i * 2, keys.getValueAtIndex(r, i));
-                flat.setValueAtIndex(r, i * 2 + 1, values.getValueAtIndex(r, i));
-            }
-            // Entries write through a map proxy over the same native map.
-            jsi::Object owner = rdmaCreateMapHandleCAbi(r, rdma_cloneHandle(st->handle), st->keyType, st->valueType, st->stateBacked);
-            return rdmaSnapshotIterator(r, RdmaIterKind::Entries, t.getObject(r), rdmaMakeEntries(r, owner, flat));
-        }
-        bool keys = mode == MapViewStateCAbi::Keys;
-        jsi::Array snap = snapshotMapPart(r, st->handle, st->stateBacked, keys, keys ? st->keyType : st->valueType);
-        return rdmaSnapshotIterator(r, keys ? RdmaIterKind::Keys : RdmaIterKind::Values, t.getObject(r), std::move(snap));
+        auto snapshotMode = mode == MapViewStateCAbi::Keys ? mode : MapViewStateCAbi::Entries;
+        jsi::Array snap = snapshotMapView(r, st->handle, st->stateBacked, snapshotMode, st->keyType, st->valueType);
+        if (mode == MapViewStateCAbi::Keys) return rdmaSnapshotIterator(r, RdmaIterKind::Keys, t.getObject(r), std::move(snap));
+        jsi::Object owner = rdmaCreateMapHandleCAbi(r, rdma_cloneHandle(st->handle), st->keyType, st->valueType, st->stateBacked);
+        if (mode == MapViewStateCAbi::Values) return rdmaSnapshotIterator(r, RdmaIterKind::Values, owner, std::move(snap));
+        return rdmaSnapshotIterator(r, RdmaIterKind::Entries, t.getObject(r), rdmaMakeEntries(r, owner, snap));
     }});
     m.push_back({"contains", 1, [mode](jsi::Runtime& r, const jsi::Value& t, const jsi::Value* a, size_t n) -> jsi::Value {
         auto st = viewOf(r, t);
@@ -577,16 +574,15 @@ std::vector<RdmaProtoMethod> viewMethods(MapViewStateCAbi::Mode mode) {
             });
         }
         jsi::Value key, value;
-        if (!entryParts(r, x, key, value)) return jsi::Value(false);
-        // Present when the map maps the key to an equal value: compare on the JS side.
-        jsi::Object owner = rdmaCreateMapHandleCAbi(r, rdma_cloneHandle(h), st->keyType, st->valueType, st->stateBacked);
-        if (!owner.getPropertyAsFunction(r, "containsKey").callWithThis(r, owner, key).getBool()) return jsi::Value(false);
-        jsi::Value cur = owner.getPropertyAsFunction(r, "get").callWithThis(r, owner, key);
-        if (cur.isObject() && cur.getObject(r).hasProperty(r, "equals")) {
-            jsi::Object co = cur.getObject(r);
-            return co.getPropertyAsFunction(r, "equals").callWithThis(r, co, value);
-        }
-        return jsi::Value(jsi::Value::strictEquals(r, cur, value));
+        if (!rdmaEntryParts(r, x, key, value)) return jsi::Value(false);
+        void* k = jsiToHandle(r, key, st->keyType);
+        void* v = jsiToHandle(r, value, st->valueType);
+        return run(r, st->stateBacked, false, [h, k, v]() -> RdmaResult {
+            bool has = rdma_mapContainsEntry(h, k, v);
+            dispose(k);
+            dispose(v);
+            return errorOr(RdmaResult::boolean(has));
+        });
     }});
     m.push_back({"remove", 1, [mode](jsi::Runtime& r, const jsi::Value& t, const jsi::Value* a, size_t n) -> jsi::Value {
         auto st = viewOf(r, t);
@@ -594,7 +590,7 @@ std::vector<RdmaProtoMethod> viewMethods(MapViewStateCAbi::Mode mode) {
         void* h = st->handle;
         if (mode == MapViewStateCAbi::Entries) {
             jsi::Value key, value;
-            if (!entryParts(r, x, key, value)) return jsi::Value(false);
+            if (!rdmaEntryParts(r, x, key, value)) return jsi::Value(false);
             void* k = jsiToHandle(r, key, st->keyType);
             void* v = jsiToHandle(r, value, st->valueType);
             return run(r, st->stateBacked, true, [h, k, v]() -> RdmaResult {
@@ -655,14 +651,15 @@ std::vector<RdmaProtoMethod> viewMethods(MapViewStateCAbi::Mode mode) {
         auto st = viewOf(r, t);
         jsi::Function toStr = r.global().getPropertyAsFunction(r, "String");
         std::string out = "[";
-        jsi::Array keys = snapshotMapPart(r, st->handle, st->stateBacked, true, st->keyType);
-        jsi::Array values = snapshotMapPart(r, st->handle, st->stateBacked, false, st->valueType);
-        size_t n = std::min(keys.size(r), values.size(r));
-        for (size_t i = 0; i < n; i++) {
+        jsi::Array snapshot = snapshotMapView(r, st->handle, st->stateBacked, mode, st->keyType, st->valueType);
+        const size_t step = mode == MapViewStateCAbi::Entries ? 2 : 1;
+        for (size_t i = 0; i < snapshot.size(r); i += step) {
             if (i) out += ", ";
-            if (mode != MapViewStateCAbi::Values) out += toStr.call(r, keys.getValueAtIndex(r, i)).getString(r).utf8(r);
-            if (mode == MapViewStateCAbi::Entries) out += "=";
-            if (mode != MapViewStateCAbi::Keys) out += toStr.call(r, values.getValueAtIndex(r, i)).getString(r).utf8(r);
+            out += toStr.call(r, snapshot.getValueAtIndex(r, i)).getString(r).utf8(r);
+            if (mode == MapViewStateCAbi::Entries) {
+                out += "=";
+                out += toStr.call(r, snapshot.getValueAtIndex(r, i + 1)).getString(r).utf8(r);
+            }
         }
         out += "]";
         return jsi::String::createFromUtf8(r, out);

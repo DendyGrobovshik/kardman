@@ -31,6 +31,7 @@ import com.example.kernel.internal.services.echoIntMapSuspend
 import com.example.kernel.internal.services.echoMethod
 import com.example.kernel.internal.services.echoMethodList
 import com.example.kernel.internal.services.echoMethodSuspend
+import com.example.kernel.internal.services.entryProbeMap
 import com.example.kernel.internal.services.echoStringMap
 import com.example.kernel.internal.services.defaultMethod
 import com.example.kernel.internal.services.EnumConfig
@@ -319,6 +320,23 @@ fun runCollectionIdiomsDemo() {
     )
     val nested = echoIntListMap(mapOf(1 to listOf(1, 2), 2 to listOf(3, 4)))
     println("COLL_NESTED: flat=${nested.values.flatten().sum()} max=${nested.values.maxOf { it.size }}")
+    val entries = entryProbeMap()
+    val expected = linkedMapOf("first" to 1.5, "second" to 1.5, "last" to 2.5)
+    val nativeEntry = entries.entries.first()
+    val guestEntry = expected.entries.first()
+    val paired = entries.map { it.key to it.value } == expected.toList()
+    val equal = nativeEntry == guestEntry && guestEntry == nativeEntry
+    val hash = nativeEntry.hashCode() == guestEntry.hashCode()
+    val contains = guestEntry in entries.entries
+    val mutable = echoStringMap(linkedMapOf("first" to "same", "second" to "same", "last" to "other")) as MutableMap<String, String>
+    val iterator = mutable.values.iterator()
+    iterator.next()
+    iterator.next()
+    iterator.remove()
+    val removed = mutable.keys.toSet() == setOf("first", "last") && iterator.next() == "other" && !iterator.hasNext()
+    val removedEntry = mutable.entries.remove(linkedMapOf("first" to "same").entries.first())
+    println("COLL_VIEW: paired=$paired equal=$equal hash=$hash contains=$contains selected=$removed removeEntry=$removedEntry")
+
 }
 
 /**

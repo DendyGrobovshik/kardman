@@ -48,7 +48,10 @@ object RdmaSourceSnapshot {
         file.writeText(
             json.encodeToString(
                 RdmaSymbolSources.serializer(),
-                RdmaSymbolSources(analysis.moduleId, sources),
+                RdmaSymbolSources(
+                    analysis.moduleId, sources, analysis.bridgeFunctions,
+                    analysis.declarations.mapNotNull { d -> d.classPolyfill?.let { d.fqn to it } }.toMap(),
+                ),
             ),
         )
         return file

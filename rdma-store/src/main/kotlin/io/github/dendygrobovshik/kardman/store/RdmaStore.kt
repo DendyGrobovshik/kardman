@@ -21,6 +21,9 @@ import io.github.dendygrobovshik.kardman.kernel.RdmaPolyfillIndex
 import io.github.dendygrobovshik.kardman.types.PolyfillIndex
 import io.github.dendygrobovshik.kardman.kernel.RdmaPluginReleases
 import io.github.dendygrobovshik.kardman.types.Changelog
+import io.github.dendygrobovshik.kardman.types.ChangelogChangeKind
+import io.github.dendygrobovshik.kardman.types.ChangelogEntry
+import io.github.dendygrobovshik.kardman.types.UpdateSeverity
 import io.github.dendygrobovshik.kardman.types.PluginRelease
 import io.github.dendygrobovshik.kardman.types.PluginState
 import io.github.dendygrobovshik.kardman.types.ResyncRequest
@@ -55,19 +58,22 @@ class RdmaStore(
      * CI populates [versionsDir], and re-sync serves from it. Reloading lets a long-running server
      * pick up newly published releases without restarting.
      */
+    @Synchronized
     fun reload() {
         val dir = versionsDir ?: return
-        loadReleases(dir)
-        val changelogFile = File(dir, "changelog.json")
-        if (changelogFile.isFile) {
-            changelog = RdmaChangelog.read(changelogFile)
-        }
+        val nextReleases = RdmaPluginReleases.loadAll(dir)
+        val nextChangelog = File(dir, "changelog.json").takeIf { it.isFile }?.let(RdmaChangelog::read) ?: Changelog()
+        val nextIndex = RdmaPolyfillIndex.read(dir)
         loadBundles(File(dir, "bundles"))
-        index = RdmaPolyfillIndex.read(dir)
+        releases.clear()
+        nextReleases.values.flatten().forEach(::registerRelease)
+        changelog = nextChangelog
+        index = nextIndex
         File(dir, TELEMETRY_FILE).takeIf { it.isFile }?.let { f -> runCatching { seen.putAll(decodeTelemetry(f.readText())) } }
     }
 
     /** The polyfill index (normally read from `versions/polyfills.json` by [reload]). */
+    @Synchronized
     fun setPolyfillIndex(index: PolyfillIndex) {
         this.index = index
     }
@@ -77,24 +83,26 @@ class RdmaStore(
      * them (compatibility.md §8.2): for each kernel module the plugin uses that changed after
      * `H` up to the kernel the plugin was built against, an `F` built at least that recently.
      */
-    private fun fPolyfillsFor(target: PluginRelease, hostVersion: Int, hostGeneration: String): List<String>? {
+    private fun fPolyfillsFor(target: PluginRelease, hostVersion: Int, hostGeneration: String): Map<String, String>? {
         val builtAgainst = target.contract.builtAgainstKernel
-        val keys = mutableListOf<String>()
+        val keys = linkedMapOf<String, String>()
         for (module in target.contract.moduleDeps) {
             val lastChange = RdmaChangelog.lastChange(changelog, module, builtAgainst)
             if (lastChange <= hostVersion) continue
             val ref = index.f[module]?.get(hostVersion.toString())?.get(hostGeneration) ?: return null
             if (ref.version < lastChange) return null
-            keys += ref.hash
+            keys[module] = ref.hash
         }
         return keys
     }
 
+    @Synchronized
     fun registerRelease(release: PluginRelease) {
         releases.getOrPut(release.contract.pluginId) { mutableListOf() }.add(release)
     }
 
     /** Loads plugin releases from the `versions/plugins/` directory. */
+    @Synchronized
     fun loadReleases(versionsDir: File) {
         RdmaPluginReleases.loadAll(versionsDir).values.forEach { list -> list.forEach { registerRelease(it) } }
     }
@@ -103,20 +111,24 @@ class RdmaStore(
      * Stores a downloadable bundle (polyfill or plugin bundle) under a content key (§8.1), with
      * its release-time gzip copy when there is one ([RdmaBundleFiles]).
      */
+    @Synchronized
     fun putBundle(key: String, bytes: ByteArray, gzipped: ByteArray? = null) {
         bundles[key] = bytes
         if (gzipped != null) this.gzipped[key] = gzipped else this.gzipped.remove(key)
     }
 
+    @Synchronized
     fun bundle(key: String): ByteArray? = bundles[key]
 
     /** The bundle's gzip copy made at release time, or null when it was published without one. */
+    @Synchronized
     fun gzippedBundle(key: String): ByteArray? = gzipped[key]
 
     /**
      * Loads bundles from a `bundles/` directory: each file is stored under its file name as the
      * content key (§8.1). Keys are `F:<module>:<H>` / `R:<module>` / plugin-bundle sha256 hashes.
      */
+    @Synchronized
     fun loadBundles(dir: File) {
         if (!dir.isDirectory) return
         dir.listFiles { f -> f.isFile && !f.name.endsWith(RdmaBundleFiles.GZIP_SUFFIX) && !f.name.startsWith(".") }?.forEach { f ->
@@ -125,90 +137,90 @@ class RdmaStore(
         }
     }
 
+    @Synchronized
     fun setChangelog(changelog: Changelog) {
         this.changelog = changelog
     }
 
+    @Synchronized
     fun changelog(): Changelog = changelog
 
     /** Telemetry of live plugins for the `R` retention policy (§7.3). */
+    @Synchronized
     fun recordLive(usedSymbols: List<String>) {
         totalLive++
         usedSymbols.distinct().forEach { usageBySymbol[it] = (usageBySymbol[it] ?: 0) + 1 }
     }
 
+    @Synchronized
     fun resync(request: ResyncRequest, now: Instant = Instant.now()): ResyncResponse {
-        val pluginReleases = releases[request.pluginId].orEmpty()
-        // The newest compatible version whose polyfills this host can get; a version that needs
-        // a polyfill the store does not have (not built for this host or generation) is skipped.
-        val target = pluginReleases
-            .filter { it.contract.minHost <= request.hostVersion }
-            .filter { request.hostGeneration.isBlank() || it.contract.builtAgainstToolchain == request.hostGeneration }
-            .sortedByDescending { it.contract.version }
-            .firstOrNull { fPolyfillsFor(it, request.hostVersion, request.hostGeneration) != null }
-
-        val current = pluginReleases.firstOrNull { it.contract.version == request.version }
-        fun rRetained(fqn: String): Boolean {
-            val removedAt = RdmaChangelog.removedAt(changelog)[fqn] ?: return true
-            return RdmaStoreEngine.isRRetained(removedAt, now, usageFraction(fqn))
+        // A newly introduced plugin module may have an F for an older host, but no native
+        // callers there. Its artifact is selected through that plugin's moduleDeps below.
+        val bakedModules = request.hostModules?.toSet() ?: changelog.entries
+            .filter { it.version <= request.hostVersion }.map { it.module }.toSet()
+        val forward = index.f.toSortedMap().filterKeys { it in bakedModules }.mapNotNull { (module, hosts) ->
+            hosts[request.hostVersion.toString()]?.get(request.hostGeneration)?.let { module to it.hash }
+        }.toMap()
+        val id = request.pluginId ?: return ResyncResponse(null, PluginState.CURRENT, UpdateSeverity.NONE,
+            ResyncStatus.CURRENT, 0, 0, forward = forward)
+        val releasesForHost = releases[id].orEmpty()
+            .filter { it.contract.builtAgainstToolchain == request.hostGeneration }
+        val current = releasesForHost.firstOrNull { it.contract.version == request.version }
+        val removals = changelog.entries.flatMap { entry ->
+            entry.changes.filter { it.kind == ChangelogChangeKind.REMOVE }.map { it.fqn to entry }
+        }.toMap()
+        val native = mutableMapOf<String, Map<String, String>>()
+        fun nativeModule(module: String): Map<String, String> = native.getOrPut(module) {
+            RdmaChangelog.manifest(changelog, module, request.hostVersion)
+        }
+        fun removalNeedingBundle(fqn: String): ChangelogEntry? {
+            val removal = removals[fqn] ?: return null
+            return removal.takeUnless { fqn in nativeModule(it.module) }
+        }
+        fun retained(fqn: String, removal: ChangelogEntry): Boolean {
+            val removedAt = Instant.parse(removal.time)
+            return RdmaStoreEngine.isRRetained(removedAt, now, usageFraction(fqn, now))
+        }
+        fun reverse(fqn: String, removal: ChangelogEntry): String? {
+            if (!retained(fqn, removal)) return null
+            return index.r[removal.module]?.get(request.hostGeneration)?.firstOrNull { ref ->
+                ref.version == removal.version && fqn in ref.symbols
+            }?.hash
+        }
+        fun stateOf(release: PluginRelease): PluginState = RdmaStoreEngine.pluginState(changelog, release.contract.usedSymbols) { fqn ->
+            removalNeedingBundle(fqn)?.let { reverse(fqn, it) != null } ?: true
         }
 
-        val state = current
-            ?.let { RdmaStoreEngine.pluginState(changelog, it.contract.usedSymbols, ::rRetained) }
-            ?: PluginState.CURRENT
-        current?.let { recordSeen(request.pluginId, request.version, it.contract.usedSymbols, now) }
-        val severity = RdmaStoreEngine.severityFor(state)
-
-        if (target == null) {
-            return ResyncResponse(
-                pluginId = request.pluginId,
-                state = state,
-                severity = severity,
-                status = ResyncStatus.UNAVAILABLE,
-                currentVersion = request.version,
-                targetVersion = request.version,
-            )
+        // A candidate is runnable only when every dependency of *that release* exists on this
+        // host or has an indexed artifact for this generation. Installed state drives severity.
+        data class Candidate(val release: PluginRelease, val forward: Map<String, String>, val reverse: List<String>)
+        val target = releasesForHost.sortedByDescending { it.contract.version }.firstNotNullOfOrNull { release ->
+            if (release.contract.minHost > request.hostVersion) return@firstNotNullOfOrNull null
+            // A cumulative F is compiled against this H's native module. It cannot replace
+            // an entire module that this particular app omitted when that baseline was nonempty.
+            val missingModule = request.hostModules != null &&
+                release.contract.moduleDeps.any { it !in bakedModules && nativeModule(it).isNotEmpty() }
+            if (missingModule) return@firstNotNullOfOrNull null
+            val f = fPolyfillsFor(release, request.hostVersion, request.hostGeneration) ?: return@firstNotNullOfOrNull null
+            val r = mutableListOf<String>()
+            for (fqn in release.contract.usedSymbols) {
+                val removal = removalNeedingBundle(fqn) ?: continue
+                r += reverse(fqn, removal) ?: return@firstNotNullOfOrNull null
+            }
+            Candidate(release, f, r.distinct())
         }
-
-        val polyfills = fPolyfillsFor(target, request.hostVersion, request.hostGeneration).orEmpty() +
-            rPolyfills(target, request.hostGeneration, state)
-
-        return when {
-            state == PluginState.BROKEN -> ResyncResponse(
-                pluginId = request.pluginId,
-                state = state,
-                severity = severity,
-                status = ResyncStatus.REFUSED,
-                currentVersion = request.version,
-                targetVersion = target.contract.version,
-            )
-            target.contract.version > request.version -> ResyncResponse(
-                pluginId = request.pluginId,
-                state = state,
-                severity = severity,
-                status = ResyncStatus.UPDATE,
-                currentVersion = request.version,
-                targetVersion = target.contract.version,
-                bundleHash = target.bundleHash,
-                polyfills = polyfills,
-            )
-            else -> ResyncResponse(
-                pluginId = request.pluginId,
-                state = state,
-                severity = severity,
-                status = ResyncStatus.CURRENT,
-                currentVersion = request.version,
-                targetVersion = target.contract.version,
-                bundleHash = target.bundleHash,
-                polyfills = polyfills,
-            )
+        val state = current?.let(::stateOf) ?: target?.release?.let(::stateOf) ?: PluginState.CURRENT
+        if (current != null && state != PluginState.BROKEN) recordSeen(id, request.version, current.contract.usedSymbols, now)
+        val status = when {
+            target == null && state == PluginState.BROKEN -> ResyncStatus.REFUSED
+            target == null -> ResyncStatus.UNAVAILABLE
+            target.release.contract.version != request.version -> ResyncStatus.UPDATE
+            else -> ResyncStatus.CURRENT
         }
-    }
-
-    /** `R` polyfills of the modules an at-risk plugin uses (every release that removed symbols). */
-    private fun rPolyfills(target: PluginRelease, hostGeneration: String, state: PluginState): List<String> {
-        if (state != PluginState.AT_RISK) return emptyList()
-        return target.contract.moduleDeps.flatMap { module -> index.r[module]?.get(hostGeneration).orEmpty().map { it.hash } }
+        val pluginForward = target?.forward.orEmpty()
+        return ResyncResponse(id, state, RdmaStoreEngine.severityFor(state), status, request.version,
+            target?.release?.contract?.version ?: request.version, target?.release?.bundleHash,
+            (pluginForward.values + target?.reverse.orEmpty()).distinct(), forward + pluginForward)
     }
 
     private fun recordSeen(pluginId: String, version: Int, usedSymbols: List<String>, now: Instant) {

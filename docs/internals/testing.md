@@ -22,7 +22,8 @@ limitations under the License.
 ```
 
 Runs the JVM tests of the compiler plugins (generator output, stubs, checkers), the release
-tooling and `:tests:rdma-tests`. Every e2e script runs them first.
+tooling and `:tests:rdma-tests`. The F/R regression compiles Kotlin/JS and runs the
+result with `node` from PATH. Every e2e script runs these tests first.
 
 To look at generated output directly:
 

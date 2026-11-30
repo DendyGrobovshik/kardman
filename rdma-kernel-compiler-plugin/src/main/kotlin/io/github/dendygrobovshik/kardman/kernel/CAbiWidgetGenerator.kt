@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaType
 import io.github.dendygrobovshik.kardman.types.RdmaTypeRef
@@ -22,7 +23,7 @@ import java.io.OutputStream
 
 /**
  * C-ABI variant of [RdmaWidgetGenerator] for the iOS backend. Emits:
- *  - `RdmaWidgetEntries_<mod>.kt` — the C-compatible widget entry STUBS (the body is
+ *  - `RdmaWidgetEntries_<mod>_<index>.kt` — the C-compatible widget entry STUBS (the body is
  *    injected as IR by [CAbiWidgetIrGenerator]), the content/callback lambda helper
  *    functions, and the `@EagerInitialization` + `staticCFunction` registration;
  *  - `RdmaWidgetBridge_<mod>.h/cpp` — JSI `HostFunction`s that call the entry through
@@ -37,13 +38,12 @@ class CAbiWidgetGenerator(
     private val cppOutput: (String, String) -> OutputStream,
     private val kotlinOutput: (String, String) -> OutputStream,
     kernelPackage: String = "com.example.kernel",
-    moduleId: String = "",
+    private val moduleId: String = "",
 ) {
 
     private val widgetEntriesPackage = "$kernelPackage.rdma"
     private val fileSuffix: String = if (moduleId.isEmpty()) "" else "_$moduleId"
     private val entriesFileBase = "RdmaWidgetEntries$fileSuffix"
-    private val prefix: String = CAbi.prefix(moduleId)
     private val nsOpen: String = if (moduleId.isEmpty()) "" else "namespace $moduleId {\n"
     private val nsClose: String = if (moduleId.isEmpty()) "" else "} // namespace $moduleId\n"
 
@@ -75,7 +75,9 @@ class CAbiWidgetGenerator(
     private fun simpleName(fqn: String): String = fqn.substringAfterLast('.')
 
     fun generate(widgets: List<RdmaFunctionInfo>) {
-        generateKotlinEntries(widgets)
+        for ((index, group) in widgets.groupBy { it.facadeClass }.values.withIndex()) {
+            generateKotlinEntries(index, group)
+        }
         generateCppHeader(widgets)
         generateCpp(widgets)
     }
@@ -131,8 +133,9 @@ class CAbiWidgetGenerator(
 
     // ---------------------------------------------------------- Kotlin entries
 
-    private fun generateKotlinEntries(widgets: List<RdmaFunctionInfo>) {
-        val out = kotlinOutput("$entriesFileBase.kt", "$entriesFileBase.kt").bufferedWriter()
+    private fun generateKotlinEntries(index: Int, widgets: List<RdmaFunctionInfo>) {
+        val fileName = "${entriesFileBase}_$index.kt"
+        val out = kotlinOutput(fileName, fileName).bufferedWriter()
         out.write("""@file:Suppress("FunctionName", "unused")
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlin.experimental.ExperimentalNativeApi::class, kotlin.ExperimentalStdlibApi::class)
 
@@ -153,6 +156,9 @@ import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 
 """)
+        // Defaults use the original package scope; types in the generated signatures use FQNs.
+        val pkg = widgets.first().qualifiedName.substringBeforeLast('.', "")
+        if (pkg.isNotEmpty()) out.write("import $pkg.*\n")
         val refFqns = widgets
             .flatMap { classify(it) }
             .flatMap { p ->
@@ -173,8 +179,8 @@ import kotlinx.cinterop.toKString
             }
             .distinct()
             .sorted()
-        for (ref in refFqns) {
-            out.write("import $ref\n")
+        for (refs in refFqns.groupBy(::simpleName).values) {
+            if (refs.size == 1) out.write("import ${refs.single()}\n")
         }
         out.write("\n")
         out.write("private fun <T : Any> COpaquePointer.obj(): T = asStableRef<Any>().get() as T\n\n")
@@ -188,12 +194,12 @@ import kotlinx.cinterop.toKString
             if (classify(fn).any { it.hasDefault }) out.write(implStub(fn))
             out.write(trampoline(fn))
         }
-        out.write(registration(widgets))
+        out.write(registration(index, widgets))
         out.close()
     }
 
     private fun lambdaHelpers(fn: RdmaFunctionInfo): String {
-        val cName = prefix + "compose" + fn.name
+        val cName = CAbi.widget(moduleId, fn)
         return classify(fn).mapNotNull { p -> helper(cName, p) }.joinToString("")
     }
 
@@ -203,10 +209,10 @@ import kotlinx.cinterop.toKString
     private fun helper(cName: String, p: Param): String? = when (p) {
         is Param.Content -> {
             when (p.arity) {
-                0 -> "fun ${cName}_${p.name}(${p.idName}: Long): @Composable () -> Unit {\n" +
+                0 -> "fun ${cName}_arg_${p.name}(${p.idName}: Long): @Composable () -> Unit {\n" +
                     "    val ref = RdmaBlockRef(${p.idName})\n" +
                     "    return { RdmaComposeHost.nativeInvokeScopeBlock(ref.id, currentComposer, 0); ref.touch() }\n}\n"
-                1 -> "fun ${cName}_${p.name}(${p.idName}: Long): @Composable (Int) -> Unit {\n" +
+                1 -> "fun ${cName}_arg_${p.name}(${p.idName}: Long): @Composable (Int) -> Unit {\n" +
                     "    val ref = RdmaBlockRef(${p.idName})\n" +
                     "    return { p0 -> RdmaComposeHost.nativeInvokeScopeBlock1(ref.id, currentComposer, 0, p0); ref.touch() }\n}\n"
                 else -> error("Content lambda arity ${p.arity} is not supported (only 0 or 1)")
@@ -223,16 +229,16 @@ import kotlinx.cinterop.toKString
                 "{ $params -> RdmaComposeHost.nativeInvokeCallback(ref.id, arrayOf<Any?>($arr)); ref.touch() }"
             }
             val descs = if (p.arity == 0) "" else RdmaCallbackDescs.joined(p.paramTypes)
-            "fun ${cName}_${p.name}(${p.idName}: Long): $ret {\n" +
+            "fun ${cName}_arg_${p.name}(${p.idName}: Long): $ret {\n" +
                 "    val ref = RdmaBlockRef(${p.idName}).withParamDescs(\"$descs\")\n" +
                 "    return $lambda\n}\n"
         }
         is Param.ListVal -> {
             val elemKotlin = refKotlinType(p.elemType)
-            "fun ${cName}_${p.name}(${p.name}: COpaquePointer): List<$elemKotlin> = ${p.name}.obj<List<$elemKotlin>>()\n"
+            "fun ${cName}_arg_${p.name}(${p.name}: COpaquePointer): List<$elemKotlin> = ${p.name}.obj<List<$elemKotlin>>()\n"
         }
         is Param.ListHandle -> when (p.arity) {
-            0 -> "fun ${cName}_${p.name}(${p.name}: COpaquePointer): List<() -> Unit> = ${p.name}.obj<List<Long>>().map { id ->\n" +
+            0 -> "fun ${cName}_arg_${p.name}(${p.name}: COpaquePointer): List<() -> Unit> = ${p.name}.obj<List<Long>>().map { id ->\n" +
                 "    val ref = RdmaBlockRef(id)\n" +
                 "    val fn: () -> Unit = { RdmaComposeHost.nativeInvokeCallback(ref.id, emptyArray<Any?>()); ref.touch() }\n" +
                 "    fn\n}\n"
@@ -243,7 +249,7 @@ import kotlinx.cinterop.toKString
 
     private fun stub(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
-        val cName = prefix + "compose" + fn.name
+        val cName = CAbi.widget(moduleId, fn)
         val hasDefaults = params.any { it.hasDefault }
         if (!hasDefaults) return "fun $cName(${params.joinToString(", ") { cParamSig(it) }}) {\n}\n"
         val sig = params.mapIndexed { i, p -> "${RdmaDefaultSupport.raw(i)}: ${cParamKotlinType(p)}" }
@@ -282,7 +288,7 @@ import kotlinx.cinterop.toKString
      */
     private fun trampoline(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
-        val cName = prefix + "compose" + fn.name
+        val cName = CAbi.widget(moduleId, fn)
         val sig = params.joinToString(", ") { "${it.name}: ${resolvedType(it)}" }
         val args = params.joinToString(", ") { "${it.name} = ${it.name}" }
         return "@Composable\nfun ${cName}_widget($sig) {\n    ${fn.qualifiedName}($args)\n}\n"
@@ -290,7 +296,7 @@ import kotlinx.cinterop.toKString
 
     private fun implStub(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
-        val cName = prefix + "compose" + fn.name
+        val cName = CAbi.widget(moduleId, fn)
         val sig = params.joinToString(", ") { "${it.name}: ${resolvedType(it)}" }
         return "fun ${cName}_impl($sig) {\n}\n"
     }
@@ -312,16 +318,16 @@ import kotlinx.cinterop.toKString
             else -> raw
         }
         is Param.Ref -> "$raw.obj<${p.fqn}>()"
-        is Param.Content, is Param.Callback, is Param.ListVal, is Param.ListHandle -> "${cName}_${p.name}($raw)"
+        is Param.Content, is Param.Callback, is Param.ListVal, is Param.ListHandle -> "${cName}_arg_${p.name}($raw)"
     }
 
-    private fun registration(widgets: List<RdmaFunctionInfo>): String {
+    private fun registration(index: Int, widgets: List<RdmaFunctionInfo>): String {
         if (widgets.isEmpty()) return ""
         val calls = widgets.joinToString("\n") { fn ->
-            val cName = prefix + "compose" + fn.name
+            val cName = CAbi.widget(moduleId, fn)
             "    rdmaRegisterFunction(\"$cName\", staticCFunction(::$cName))"
         }
-        return "\n@EagerInitialization\nprivate val _rdma_widgets_register = run {\n$calls\n    Unit\n}\n"
+        return "\n@EagerInitialization\nprivate val _rdma_widgets_register_$index = run {\n$calls\n    Unit\n}\n"
     }
 
     private fun cParamSig(p: Param): String = when (p) {
@@ -363,7 +369,7 @@ import kotlinx.cinterop.toKString
     private fun cWrapper(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
         val hasDefaults = params.any { it.hasDefault }
-        val cName = prefix + "compose" + fn.name
+        val cName = CAbi.widget(moduleId, fn)
         val decl = params.joinToString(", ") { cParamType(it) } +
             (if (hasDefaults) (if (params.isNotEmpty()) ", " else "") + "int32_t mask" else "")
         val types = params.joinToString(", ") { cParamTypeOnly(it) } +
@@ -405,6 +411,8 @@ $nsClose} // namespace rdma
         out.write("""#include "RdmaWidgetBridge$fileSuffix.h"
 #include "RdmaComposeCAbi.h"
 #include "RdmaJsLong.h"
+#include <RdmaPackageObject.h>
+#include <RdmaHostArgs.h>
 
 #include <string>
 
@@ -415,8 +423,10 @@ void* materializeList(jsi::Runtime& rt, jsi::Object& jsObj, const std::string& e
 
 void installRdmaWidgetBridge(jsi::Runtime& rt, jsi::Object& rdma) {
 """)
-        for (fn in widgets) {
-            out.write(hostFunction(fn))
+        for ((index, group) in widgets.groupBy { it.qualifiedName.substringBeforeLast('.', "") }.entries.withIndex()) {
+            val target = "pkg$index"
+            out.write("    auto $target = rdmaPackageObject(rt, \"${RdmaBridgeNames.packageObject(group.key)}\");\n")
+            for (fn in group.value) out.write(hostFunction(fn, target))
         }
         out.write("""}
 
@@ -426,11 +436,11 @@ $nsClose} // namespace rdma
         out.close()
     }
 
-    private fun hostFunction(fn: RdmaFunctionInfo): String {
+    private fun hostFunction(fn: RdmaFunctionInfo, target: String): String {
         val params = classify(fn)
         val hasDefaults = params.any { it.hasDefault }
-        val jsName = "compose" + fn.name
-        val cName = prefix + jsName
+        val jsName = RdmaBridgeNames.widget(fn.name)
+        val cName = CAbi.widget(moduleId, fn)
         val arity = params.size
         val extractions = params.mapIndexed { i, p -> extraction(i, p) }.joinToString("")
         val captures = params.mapIndexed { i, p -> captureExpr(i, p) }.joinToString(", ")
@@ -449,7 +459,8 @@ $nsClose} // namespace rdma
     {
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$jsName"), $arity,
-            [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+            [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* argv, size_t count) -> jsi::Value {
+                const RdmaHostArgs args(r, argv, count, ${params.indexOfLast { !it.hasDefault } + 1});
 ${if (hasDefaults) "                int32_t mask = 0;\n" else ""}$extractions
                 RdmaResult result = rdmaCallUi([$captureList]() -> RdmaResult {
                     $cName($callArgs);
@@ -460,7 +471,7 @@ ${if (hasDefaults) "                int32_t mask = 0;\n" else ""}$extractions
 $ownedCleanups                if (result.kind == RdmaResultKind::Error) return rdmaResultToJsiCAbi(r, result);
                 return jsi::Value::undefined();
             });
-        rdma.setProperty(rt, "$jsName", std::move(fn));
+        $target.setProperty(rt, "$jsName", std::move(fn));
     }
 """
     }

@@ -25,15 +25,16 @@ The versioning model: [compatibility.md §6](../design/compatibility.md).
 
 The release CLI computes the dirty subgraph of a change (the symbol plus its private
 closure) and `RdmaPolyfillMaterializer` emits it as Kotlin/JS, compiled into an `F` bundle
-keyed by the host version. For every top-level function the bundle registers:
+keyed by the host version. For a function such as `com.shop.catalog.price`, the
+bundle acquires or creates the package object and registers the implementation.
 
 ```js
-RDMA.<name> = fn;                       // JS callers (old hosts understand only this)
-rdmaInstallSlot("<fqn>", fn);           // native callers, if the host has RDMA.installSlot
+RDMA_com_shop_catalog.price = fn;
+RDMA.installSlot?.("com.shop.catalog.price", fn);
 ```
 
-Plugins call kernel functions through `RDMA.<name>`, so registering the function replaces it
-for them. Native callers need a slot.
+An already loaded plugin reads the current `price` on its package object on
+each call. The slot registration updates the target of existing native callers.
 
 ## Slots
 

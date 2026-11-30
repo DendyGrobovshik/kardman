@@ -443,6 +443,8 @@ ordinary listeners, it needs an explicit unsubscribe. `features.md` gets a note.
 
 ### 5.0 Prototype results and the revised approach — **proposal (D7)**
 
+The examples in this prototype section use the earlier flat bridge. Section 5.1 records the first-release wire format.
+
 A prototype (a plugin compiled to JS against hand-written stubs) showed that kernel
 symbols need **no IR lowering at all**. The stubs are ordinary Kotlin declarations in
 the kernel packages whose members are `inline` and whose bodies are exactly call form
@@ -499,24 +501,13 @@ superseded by this section if D7 is accepted.
 
 ### 5.1 The call form and its version
 
-The call form v1 is documented as it is today (inventory taken from the runtime and
-the generators):
+The initial release uses a stable JS object per Kotlin package. Kotlin/JS, JNI, C ABI
+and polyfill producers share `RdmaBridgeNames`. A hotfix replaces one member of the
+existing package object. It also updates the native slot by Kotlin FQN. Development
+hosts and bundles built with the earlier flat bridge must be rebuilt together.
 
-| Kernel symbol | JS call form v1 |
-|---|---|
-| constructor | `RDMA.create<Class>(args…)` |
-| plugin subclass of an `open` class | `RDMA.createWithOverrides('<Class>', [args…], { <method>: fn, … })` |
-| property get / set | `obj.get<Name>()` / `obj.set<Name>(v)` |
-| method | `obj.<name>(args…)` |
-| top-level function | `RDMA.<name>(args…)` |
-| suspend function / method | `RDMA._<name>Async(id, args…)` / `RDMA._<Class>_<m>Async(id, self, args…)` with `RDMA.registerContinuation` |
-| widget | `RDMA.compose<Name>(args…)` |
-| companion `val` | `RDMA.<class><Name>()` |
-| enum entry / `ordinal` / `valueOf` | name string / `RDMA.<enum>Ordinal(name)` / `RDMA.<enum>ValueOf(name)` |
-| lambda argument | id from `RDMA.registerBlock(fn, pluginId)` |
-| defaulted trailing argument | omitted / `undefined` |
-| state factories | `RDMA.mutableStateOf(v, desc)`, `mutableStateListOf`, `mutableStateMapOf` |
-| values | primitives by value, `Long` as the plugin's `Long` object, collections as proxies, `null` as `null` |
+The complete call forms, including constructors and suspend functions, are in the
+[plugin code generation reference](../internals/plugin_codegen.md#call-form-v1).
 
 **Decision needed (D2) — versioning the call form.** Today no axis versions it: `G`
 hashes Kotlin/Compose/Hermes, `H` is the kernel version. Proposal: a **bridge ABI
@@ -639,8 +630,8 @@ its own design.
 
 ### 6.3 Registration
 
-A polyfill bundle keeps registering `RDMA.<name> = fn` (old hosts understand only
-this) and additionally calls `RDMA.installSlot("<fqn>", fn)` when the host provides
+A polyfill bundle assigns the JS implementation to the declaring package object
+and additionally calls `RDMA.installSlot("<fqn>", fn)` when the host provides
 it (feature detection; old hosts skip it). The host registers `fn` as a block and fills
 the cell; arguments and the result are marshalled by the cell's descriptors.
 Exceptions propagate in both directions as for any call.
@@ -921,7 +912,7 @@ once when its block was a remembered lambda (Android).
 | Item | Why later |
 |---|---|
 | ~~Identity keys for `changed(object)`~~ | **done (2026-11-19):** the composer proxy passes kernel objects and states as themselves and other JS objects as `JsIdentityKey(id)` (a per-runtime `WeakMap`), for `changed` and effect keys, on both platforms ([compose_protocol.md](../internals/compose_protocol.md#object-keys)). Containers, plugin composables with object parameters, `remember(obj)` and object effect keys now skip as in Compose. Plugin objects compare by identity, not `equals` |
-| `StateFlow` / `Flow` from the kernel | Agreed to take after components and cancellation; `StateFlow` maps onto existing state, `Flow` on top of cancellation; needs a short design |
+| `StateFlow` / `Flow` across the bridge | Prototype kernel-owned and plugin-owned flows together. See [the pre-release plan](#12-pre-release-plan). |
 | Plugin subclassing redesign (paused, 2026-11-19) | Overrides compiled as real Kotlin functions with parameters (today: expression-body text without parameters), so native callers can pass arguments to an override (§6.7 step 3) |
 | Full hotfix coverage (§2.7): polyfills compiled against the stubs, then `suspend`, lambdas, widgets, properties/statics | Every kind of symbol runs its new version everywhere; each item gets a short design first. Today a `suspend`/lambda hotfix does not even reach JS callers (wrong call form) |
 | Class-member hotfix (stage 4b, §6.5) | Needs its own design: shells, identity, vtables |
@@ -938,3 +929,27 @@ once when its block was a remembered lambda (Android).
 | Widget polyfills | The materializer cannot build a `@Composable` polyfill yet, so widgets stay non-emulatable anchors of the `floor` (`compatibility.md` §5.2 *current limit*) |
 | New field on an existing native class; layout fingerprint in the manifest | Open design questions (`compatibility.md` §6.7 *open*), to settle with the user |
 | Nullable primitive widget parameters (`Double?`, `Int?`, …) | A primitive widget argument crosses unboxed, so `null` cannot cross (an omitted argument still selects the default through the mask). Needs a boxed path for the nullable case |
+
+## 12. Pre-release plan
+
+### Compatibility fixes
+
+1. **Check the released API.** The signature gate rejects changes to function and method return types, including nested types and nullability. The release compares the current class manifest with the previous snapshot and rejects removal of a method, getter, setter or companion getter when the class stays in the API. Retain a deprecated member as a compatibility shim.
+2. **Read omitted default arguments on both bridges.** Check the actual JSI argument count before reading a trailing parameter in each generated call path. Keep explicit `undefined` and nullable `null` distinct. Build a plugin once, append a defaulted parameter to its kernel function or widget, then run the original HBC on the new Android and iOS hosts.
+3. **Resolve plugin dependencies for the version about to run.** On a fresh installation of an old plugin, the store currently omits a published `R` because it checks the installed version. Resolve and verify the target's required `R` for the host's toolchain generation. Exercise first install, already installed and migration to a version which has stopped using the symbol. Both clients must process required polyfills even when the plugin version stays current.
+4. **Deliver kernel releases independently.** At a host update point, apply eligible kernel changes for its `H`, toolchain generation `G` and shipped modules, including functions called exclusively by native code. Test an app with zero plugins, then repeat with an unchanged plugin. Also test a third release restoring the originally baked implementation. The release CLI currently produces an empty `F` plan on that third release and retains the preceding `F` in the index. A warm host must be able to retire the installed override as well as install one.
+
+### Bridge work
+
+- **Names across packages.** The first-release bridge uses a global object per Kotlin package and distinct synthetic operation names. Native hotfix slots retain their FQN keys. The collision fixtures cover equal short names, a constructor next to a user-defined factory, and a hotfix arriving after the plugin. With the pinned HBC 99 compiler and release flags, changing `RDMA.price` to `RDMA_com_shop_catalog.price` in a single generated function added 16 bytes with either one or 1,000 call sites and emitted the same call instructions. A trivial JSI host function on the iPhone 17 simulator took a median 28.49 ns via `RDMA.work` and 27.78 ns via a package global over 10 million calls per variant. Device UI workloads remain a separate measurement.
+- **Bidirectional `Flow` and `StateFlow` prototype.** The stand exchanges `Flow<Int>` and `StateFlow<Int>` through explicit adapters. Each collection has its own subscription. The next pull acknowledges the preceding emission after the collector returns. The Android and iOS probes cover completion, exceptions, cancellation, two collectors, replay, snapshot reads and conflation. The bridge adapter classes anchor `minHost` to their first native release. Direct Flow types in `@RDMA` signatures remain a compiler extension to design.
+- **Android Activity recreation.** The process owns Hermes and its asset manager. The stand recreates its screen without starting another thread or re-evaluating baked bundles. The API 36 arm64 rotation probe observed the same PID and a single initialization.
+- **Component replacement.** Register `main` and `details` in v1, then register only `main` in v2. Today both registries replace one name at a time, leaving `details` callable from v1. Publish the successful registration set per plugin and compare live replacement with a cold start. Track the reported `TypeError: undefined is not a function` separately. In a guest-side probe the compiled zero-argument fixture registered and rendered. Passing an extra host argument shifted the Composer argument and produced a method-call TypeError. Compare the registered parameter descriptors with the host arguments before the first composition and report the component name and expected arity. The field case still needs its first JS stack frame.
+- **Collections.** A values iterator on a bridged ordered map currently snapshots values alone. With `a → 7, b → 7`, removing the second visited value removes the entry for `a`. Retain the corresponding keys in the iterator and verify that the native and plugin views both retain `a`. Take one snapshot of key/value pairs on iOS, which currently snapshots keys and values separately. Keep iteration batched across the bridge. Compare a bridged map entry with an ordinary Kotlin/JS entry holding the same key and value. Also retain a `mutableStateListOf(...).subList(...)` before composition, render from that view alone and mutate an element. The Android sublist proxy drops the state-backed flag, whereas iOS preserves it. Check recomposition on both platforms.
+
+### Release rehearsal
+
+- Within one toolchain generation, run the same retained plugin HBC on an older and a newer host on each platform. Run new plugins with an old eligible host and its polyfills. Repeat first install, warm apply, offline restart and an update with a missing or failed bundle. Verify the active kernel behaviour and registered UI components after each step.
+- Exercise two real toolchain generations. The current generation e2e uses one compiler for both labels. Verify the generation sent by each client, the compiler and Hermes inputs used to produce each bundle, and fallback to a verified compatible release. Upgrade the app across generations while keeping the plugin's release number unchanged and check which HBC it executes.
+- Exercise platform-specific kernel bodies. With two analysis inputs for the same function returning different literals, release preparation emits the body from whichever analysis comes first. Represent a platform-specific implementation explicitly or reject the ambiguous polyfill during preparation.
+- Make release publication recoverable. Moving the input analysis between `prepare` and `commit-release` leaves a published changelog with missing signature and source snapshots. Freeze inputs during preparation, verify a complete release before making it visible, and test retry after interruption.

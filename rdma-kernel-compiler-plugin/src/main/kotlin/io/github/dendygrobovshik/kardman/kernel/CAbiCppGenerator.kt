@@ -16,6 +16,7 @@
 package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaEnumInfo
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaParameterInfo
@@ -29,9 +30,8 @@ import java.io.BufferedWriter
 import java.io.OutputStream
 
 /**
- * Generates the C++ side of the C ABI: per-class proxies + the module bridge.
- * Mirrors `CppGenerator` but the "leaf" is a direct call to the generated
- * `rdma_<mod>_<Class>_<member>` Kotlin `@CName` functions instead of JNI.
+ * Generates the iOS module bridge and its object proxies. Each package object exposes the
+ * stable guest names. The compiled host resolves its Kotlin shims through the C registry.
  */
 class CAbiCppGenerator(
     private val moduleId: String,
@@ -41,11 +41,15 @@ class CAbiCppGenerator(
     private val nsOpen: String = if (moduleId.isEmpty()) "" else "namespace $moduleId {\n"
     private val nsClose: String = if (moduleId.isEmpty()) "" else "} // namespace $moduleId\n"
 
+    private lateinit var names: CAbi.Names
+    private val RdmaClassInfo.proxyName: String get() = names.symbol("class", qualifiedName)
+    private val RdmaFunctionInfo.packageName: String get() = qualifiedName.substringBeforeLast('.', "")
+
     fun generate(classInfos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo> = emptyList()) {
         val plainFunctions = functions.filter { !it.composable }
+        names = CAbi.Names(moduleId, classInfos, plainFunctions, enums)
         // A module with only widgets (or nothing) still gets its bridge: the app aggregates every module.
         enumFqns = enums.map { it.qualifiedName }.toSet()
-        enumInfos = enums
         generateCAbiHeader(classInfos, plainFunctions, enums)
         for (info in classInfos) {
             generateProxyHeader(info)
@@ -55,7 +59,6 @@ class CAbiCppGenerator(
     }
 
     private var enumFqns: Set<String> = emptySet()
-    private var enumInfos: List<RdmaEnumInfo> = emptyList()
 
     private fun isEnumType(typeName: String): Boolean = typeName in enumFqns
 
@@ -67,8 +70,6 @@ class CAbiCppGenerator(
 
     private fun isObjectRef(typeName: String): Boolean =
         CAbi.forMemberType(typeName).isHandle
-
-    private fun cFn(name: String): String = CAbi.prefix(moduleId) + name
 
     private fun cParamType(p: RdmaParameterInfo): String = when (val ty = p.type.type) {
         is RdmaType.UnitType -> "void"
@@ -132,7 +133,7 @@ class CAbiCppGenerator(
             for (ctor in info.constructors) {
                 val params = ctor.parameters.map { memberCppType(it.type) to it.name }
                 val withMask = if (ctor.parameters.any { it.hasDefault }) params + ("int32_t" to "mask") else params
-                out.write(cWrapper("void*", cFn(info.className + "_new"), withMask) + "\n")
+                out.write(cWrapper("void*", names.symbol("ctor", info.qualifiedName), withMask) + "\n")
             }
             for (method in info.methods.filter { !it.isSuspend }) {
                 // A lambda result crosses as a handle (the parameter form is a block id).
@@ -142,52 +143,52 @@ class CAbiCppGenerator(
                     method.parameters.forEach { add(memberCppType(it.type) to it.name) }
                 }
                 val withMask = if (method.parameters.any { it.hasDefault }) params + ("int32_t" to "mask") else params
-                out.write(cWrapper(ret, cFn(info.className + "_" + method.name), withMask) + "\n")
+                out.write(cWrapper(ret, names.symbol("method", info.qualifiedName, method.name), withMask) + "\n")
             }
             for (prop in info.properties) {
                 val ret = if (prop.functionType != null) "void*" else memberCppType(prop.type)
-                out.write(cWrapper(ret, cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() }), listOf("void*" to "handle")) + "\n")
+                out.write(cWrapper(ret, names.symbol("get", info.qualifiedName, prop.name), listOf("void*" to "handle")) + "\n")
                 if (prop.isMutable) {
-                    out.write(cWrapper("void", cFn(info.className + "_set" + prop.name.replaceFirstChar { it.uppercase() }), listOf("void*" to "handle", memberCppType(prop.type) to "value")) + "\n")
+                    out.write(cWrapper("void", names.symbol("set", info.qualifiedName, prop.name), listOf("void*" to "handle", memberCppType(prop.type) to "value")) + "\n")
                 }
             }
             for (static in info.statics) {
                 val ret = memberCppType(static.type)
-                out.write(cWrapper(ret, cFn(info.className + "_get" + static.name.replaceFirstChar { it.uppercase() }), emptyList()) + "\n")
+                out.write(cWrapper(ret, names.symbol("static", info.qualifiedName, static.name), emptyList()) + "\n")
             }
-            out.write(cWrapper("void", cFn(info.className + "_setVtable"), listOf("void*" to "handle", "void*" to "vtable")) + "\n")
+            out.write(cWrapper("void", names.symbol("vt", info.qualifiedName), listOf("void*" to "handle", "void*" to "vtable")) + "\n")
         }
-        for (fn in functions) {
+        for (fn in functions.filter { !it.suspend }) {
             val ret = cRetType(fn.returnType)
             val params = fn.parameters.map { cParamType(it) to it.name }
             val withMask = if (fn.parameters.any { it.hasDefault }) params + ("int32_t" to "mask") else params
-            out.write(cWrapper(ret, cFn(fn.name), withMask) + "\n")
+            out.write(cWrapper(ret, names.symbol("fn", fn.qualifiedName), withMask) + "\n")
         }
         for (fn in functions.filter { it.suspend }) {
             val params = listOf("int64_t" to "completionId") + fn.parameters.map { cParamType(it) to it.name }
             val withMask = if (fn.parameters.any { it.hasDefault }) params + ("int32_t" to "mask") else params
-            out.write(cWrapper("void", cFn(fn.name + "Async"), withMask) + "\n")
+            out.write(cWrapper("void", names.symbol("async", fn.qualifiedName), withMask) + "\n")
         }
         for (info in infos) {
             for (method in info.methods.filter { it.isSuspend }) {
                 val params = listOf("int64_t" to "completionId", "void*" to "receiver") +
                     method.parameters.map { memberCppType(it.type) to it.name }
                 val withMask = if (method.parameters.any { it.hasDefault }) params + ("int32_t" to "mask") else params
-                out.write(cWrapper("void", cFn(info.className + "_" + method.name + "Async"), withMask) + "\n")
+                out.write(cWrapper("void", names.symbol("asyncMethod", info.qualifiedName, method.name), withMask) + "\n")
             }
         }
-        for (e in enumInfos) {
-            out.write(cWrapper("int32_t", cFn(e.enumName + "_ordinal"), listOf("const char*" to "entryName")) + "\n")
-            out.write(cWrapper("const char*", cFn(e.enumName + "_valueOf"), listOf("const char*" to "entryName")) + "\n")
+        for (e in enums) {
+            out.write(cWrapper("int32_t", names.symbol("ordinal", e.qualifiedName), listOf("const char*" to "entryName")) + "\n")
+            out.write(cWrapper("const char*", names.symbol("valueOf", e.qualifiedName), listOf("const char*" to "entryName")) + "\n")
         }
-        out.write(cWrapper("int32_t", cFn("typeIdOf"), listOf("void*" to "handle")) + "\n")
+        out.write(cWrapper("int32_t", CAbi.typeIdOf(moduleId), listOf("void*" to "handle")) + "\n")
         out.close()
     }
 
     // ------------------------------------------------------------- proxy files
 
     private fun generateProxyHeader(info: RdmaClassInfo) {
-        val out = output("${info.className}Proxy.h", "${info.className}Proxy.h").bufferedWriter()
+        val out = output("${info.proxyName}Proxy.h", "${info.proxyName}Proxy.h").bufferedWriter()
         out.write("""#pragma once
 #include <jsi/jsi.h>
 #include <memory>
@@ -199,16 +200,16 @@ class CAbiCppGenerator(
 namespace facebook {
 namespace rdma {
 $nsOpen
-class ${info.className}NativeState : public RdmaObjectNativeStateCAbi {
+class ${info.proxyName}NativeState : public RdmaObjectNativeStateCAbi {
 public:
-    ${info.className}NativeState(void* handle);
-    ~${info.className}NativeState() override;
+    ${info.proxyName}NativeState(void* handle);
+    ~${info.proxyName}NativeState() override;
     RdmaVtable* vtable_ = nullptr;
 };
 
-void register${info.className}Bridge(jsi::Runtime& rt);
-jsi::Object create${info.className}Instance(jsi::Runtime& rt, const jsi::Value* args, size_t count);
-jsi::Object create${info.className}Wrapper(jsi::Runtime& rt, void* handle);
+void register${info.proxyName}Bridge(jsi::Runtime& rt);
+jsi::Object create${info.proxyName}Instance(jsi::Runtime& rt, const jsi::Value* args, size_t count);
+jsi::Object create${info.proxyName}Wrapper(jsi::Runtime& rt, void* handle);
 
 $nsClose} // namespace rdma
 } // namespace facebook
@@ -217,72 +218,77 @@ $nsClose} // namespace rdma
     }
 
     private fun generateProxyCpp(info: RdmaClassInfo, allClasses: List<RdmaClassInfo>) {
-        val out = output("${info.className}Proxy.cpp", "${info.className}Proxy.cpp").bufferedWriter()
-        out.write("""#include "${info.className}Proxy.h"
+        val out = output("${info.proxyName}Proxy.cpp", "${info.proxyName}Proxy.cpp").bufferedWriter()
+        out.write("""#include "${info.proxyName}Proxy.h"
 #include "RdmaCAbi$fileSuffix.h"
 #include "RdmaBridge$fileSuffix.h"
 #include "RdmaComposeCAbi.h"
+#include <RdmaHostArgs.h>
 #include "RdmaLog.h"
 """)
         // Include the other value-type proxies so cross-referencing fields/params
         // (e.g. `Shape.cornerRadius: Dp?`) can call their `create*Wrapper`/`*NativeState`.
         for (other in allClasses) {
-            if (other.className != info.className) {
-                out.write("#include \"${other.className}Proxy.h\"\n")
+            if (other.qualifiedName != info.qualifiedName) {
+                out.write("#include \"${other.proxyName}Proxy.h\"\n")
             }
         }
         out.write("""
-#define LOG_TAG "Rdma${info.className}"
+#define LOG_TAG "Rdma${info.proxyName}"
 
 namespace facebook {
 namespace rdma {
 $nsOpen
-${info.className}NativeState::${info.className}NativeState(void* handle)
+${info.proxyName}NativeState::${info.proxyName}NativeState(void* handle)
     : RdmaObjectNativeStateCAbi(handle) {}
 
-${info.className}NativeState::~${info.className}NativeState() {
+${info.proxyName}NativeState::~${info.proxyName}NativeState() {
     delete vtable_;
 }
 
 """)
         // Property getters/setters
         for (prop in info.properties) {
-            val getterName = "get${prop.name.replaceFirstChar { it.uppercase() }}"
-            val ret = CAbi.forMemberType(prop.type).cppType
+            val getterName = RdmaBridgeNames.getter(prop.name)
+            val getFn = names.symbol("get", info.qualifiedName, prop.name)
             val body = when {
                 prop.functionType != null -> {
                     val ft = prop.functionType!!.type as RdmaType.FunctionType
-                    "    void* h = ${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle());\n" +
+                    "    void* h = $getFn(state->handle());\n" +
                         "    checkKotlinError(r);\n" +
                         "    return rdmaWrapNativeFunctionCAbi(r, h, \"${RdmaCallbackDescs.joined(ft.parameters)}\", \"${RdmaCallbackDescs.of(ft.returnType)}\");\n"
                 }
                 prop.isList -> {
                     val elem = prop.listElementType ?: "kotlin.Any"
-                    "    void* h = ${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle());\n" +
+                    "    void* h = $getFn(state->handle());\n" +
                         "    return createListHandle(r, h, \"$elem\");\n"
                 }
                 prop.isMap -> {
                     val key = prop.mapKeyType ?: "kotlin.Any"
                     val value = prop.mapValueType ?: "kotlin.Any"
-                    "    void* h = ${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle());\n" +
+                    "    void* h = $getFn(state->handle());\n" +
                         "    return createMapHandle(r, h, \"$key\", \"$value\");\n"
                 }
-                prop.type == "kotlin.String" -> "    const char* s = ${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle());\n    return rdmaCStrToJs(r, s);\n"
-                isEnumType(prop.type) -> "    const char* s = ${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle());\n    return jsi::String::createFromUtf8(r, s);\n"
-                prop.type == "kotlin.Int" -> "    return jsi::Value((double)${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle()));\n"
-                prop.type == "kotlin.Boolean" -> "    return jsi::Value(${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle()));\n"
-                prop.type == "kotlin.Double" || prop.type == "kotlin.Float" -> "    return jsi::Value(${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle()));\n"
-                prop.type == "kotlin.Long" -> "    return rdmaLongToJs(r, (long long)${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle()));\n"
-                else -> "    void* h = ${cFn(info.className + "_get" + prop.name.replaceFirstChar { it.uppercase() })}(state->handle());\n    return create${rdmaClassByName(prop.type, allClasses)?.className ?: "?"}Wrapper(r, h);\n"
+                prop.type == "kotlin.String" -> "    const char* s = $getFn(state->handle());\n    return rdmaCStrToJs(r, s);\n"
+                isEnumType(prop.type) -> "    const char* s = $getFn(state->handle());\n    return jsi::String::createFromUtf8(r, s);\n"
+                prop.type == "kotlin.Int" -> "    return jsi::Value((double)$getFn(state->handle()));\n"
+                prop.type == "kotlin.Boolean" -> "    return jsi::Value($getFn(state->handle()));\n"
+                prop.type == "kotlin.Double" || prop.type == "kotlin.Float" -> "    return jsi::Value($getFn(state->handle()));\n"
+                prop.type == "kotlin.Long" -> "    return rdmaLongToJs(r, (long long)$getFn(state->handle()));\n"
+                else -> {
+                    val type = rdmaClassByName(prop.type, allClasses)
+                    val wrap = type?.let { "create${it.proxyName}Wrapper(r, h)" } ?: "wrapAnyCAbi(r, nullptr, h)"
+                    "    void* h = $getFn(state->handle());\n    checkKotlinError(r);\n    return $wrap;\n"
+                }
             }
-            out.write("""static jsi::Value ${info.className}_$getterName(jsi::Runtime& r, const jsi::Value& thisVal) {
-    auto state = std::static_pointer_cast<${info.className}NativeState>(thisVal.asObject(r).getNativeState(r));
+            out.write("""static jsi::Value ${info.proxyName}_$getterName(jsi::Runtime& r, const jsi::Value& thisVal) {
+    auto state = std::static_pointer_cast<${info.proxyName}NativeState>(thisVal.asObject(r).getNativeState(r));
 $body}
 
 """)
             if (prop.isMutable) {
-                val setterName = "set${prop.name.replaceFirstChar { it.uppercase() }}"
-                val setFn = cFn(info.className + "_set" + prop.name.replaceFirstChar { it.uppercase() })
+                val setterName = RdmaBridgeNames.setter(prop.name)
+                val setFn = names.symbol("set", info.qualifiedName, prop.name)
                 val argBlock: String
                 val argExpr: String
                 when {
@@ -320,14 +326,15 @@ $body}
                         argBlock = "    void* v = nullptr;\n" +
                             "    if (!args[0].isNull() && args[0].isObject()) {\n" +
                             "        auto argObj = args[0].asObject(r);\n" +
-                            "        auto argState = std::static_pointer_cast<${rdmaClassByName(prop.type, allClasses)?.className?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(r));\n" +
+                            "        auto argState = std::static_pointer_cast<${rdmaClassByName(prop.type, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(r));\n" +
                             "        if (argState) v = argState->handle();\n" +
                             "    }\n"
                         argExpr = "v"
                     }
                 }
-                out.write("""static jsi::Value ${info.className}_$setterName(jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
-    auto state = std::static_pointer_cast<${info.className}NativeState>(thisVal.asObject(r).getNativeState(r));
+                out.write("""static jsi::Value ${info.proxyName}_$setterName(jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, 1);
+    auto state = std::static_pointer_cast<${info.proxyName}NativeState>(thisVal.asObject(r).getNativeState(r));
 $argBlock    $setFn(state->handle(), $argExpr);
     return jsi::Value::undefined();
 }
@@ -340,13 +347,14 @@ $argBlock    $setFn(state->handle(), $argExpr);
         for (method in info.methods.filter { !it.isSuspend }) {
             val isVoid = CAbi.isVoid(method.returnType)
             val ret = CAbi.forMemberType(method.returnType).cppType
-            out.write("""static jsi::Value ${info.className}_${method.name}(jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
-    auto state = std::static_pointer_cast<${info.className}NativeState>(thisVal.asObject(r).getNativeState(r));
+            out.write("""static jsi::Value ${info.proxyName}_${RdmaBridgeNames.function(method.name)}(jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${method.parameters.indexOfLast { !it.hasDefault } + 1});
+    auto state = std::static_pointer_cast<${info.proxyName}NativeState>(thisVal.asObject(r).getNativeState(r));
 """)
             if (method.isOpen && method.vtableId >= 0) {
                 out.write("""    if (state->vtable_ && (size_t)${method.vtableId} < state->vtable_->entries.size() && state->vtable_->entries[${method.vtableId}]) {
         auto& irt = *(jsi::IRuntime*)&r;
-        return state->vtable_->entries[${method.vtableId}]->call(irt, args, count);
+        return state->vtable_->entries[${method.vtableId}]->call(irt, argv, count);
     }
 """)
             }
@@ -382,7 +390,7 @@ $argBlock    $setFn(state->handle(), $argExpr);
                     } else if (param.isMap) {
                         out.write("        arg_${param.name} = materializeMap(r, argObj, \"${param.mapKeyType ?: ""}\", \"${param.mapValueType ?: ""}\");\n")
                     } else {
-                        out.write("        auto argState = std::static_pointer_cast<${rdmaClassByName(param.type, allClasses)?.className?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(r));\n")
+                        out.write("        auto argState = std::static_pointer_cast<${rdmaClassByName(param.type, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(r));\n")
                         out.write("        if (argState) arg_${param.name} = argState->handle();\n")
                     }
                     out.write("    }\n")
@@ -421,7 +429,7 @@ $argBlock    $setFn(state->handle(), $argExpr);
                 addAll(argNames)
                 if (hasDefaults) add("mask")
             }.joinToString(", ")
-            val call = "${cFn(info.className + "_" + method.name)}($callArgs)"
+            val call = "${names.symbol("method", info.qualifiedName, method.name)}($callArgs)"
 
             if (isVoid) {
                 out.write("    $call;\n    checkKotlinError(r);\n    return jsi::Value::undefined();\n")
@@ -442,8 +450,8 @@ $argBlock    $setFn(state->handle(), $argExpr);
                     method.returnType == "kotlin.Long" -> "    return rdmaLongToJs(r, (long long)jret);\n"
                     else -> {
                         val rdma = rdmaClassByName(method.returnType, allClasses)
-                        if (rdma != null) "    return create${rdma.className}Wrapper(r, jret);\n"
-                        else "    return wrapUserObject(r, jret);\n"
+                        if (rdma != null) "    return create${rdma.proxyName}Wrapper(r, jret);\n"
+                        else "    return wrapAnyCAbi(r, nullptr, jret);\n"
                     }
                 }
                 out.write(returnExpr)
@@ -452,53 +460,54 @@ $argBlock    $setFn(state->handle(), $argExpr);
         }
 
         // register bridge
-        out.write("""// The shared prototype of every ${info.className} proxy (docs/design/runtime_rework.md §3.7):
+        out.write("""// The shared prototype of every ${info.proxyName} proxy (docs/design/runtime_rework.md §3.7):
 // built once at bridge install; a proxy is `Object.create(proto)` + its NativeState.
 // Intentionally leaked — it lives as long as the runtime.
-static jsi::Object* g_${info.className}Proto = nullptr;
+static jsi::Object* g_${info.proxyName}Proto = nullptr;
 
-void register${info.className}Bridge(jsi::Runtime& rt) {
+void register${info.proxyName}Bridge(jsi::Runtime& rt) {
     jsi::Object proto(rt);
 """)
         for (method in info.methods.filter { !it.isSuspend }) {
             out.write("""    {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "${method.name}"), ${method.parameters.size},
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.function(method.name)}"), ${method.parameters.size},
             [](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) -> jsi::Value {
-                return ${info.className}_${method.name}(r, thisVal, args, count);
+                return ${info.proxyName}_${RdmaBridgeNames.function(method.name)}(r, thisVal, args, count);
             });
-        proto.setProperty(rt, "${method.name}", std::move(fn));
+        proto.setProperty(rt, "${RdmaBridgeNames.function(method.name)}", std::move(fn));
     }
 """)
         }
         for (prop in info.properties) {
-            val getterName = "get${prop.name.replaceFirstChar { it.uppercase() }}"
+            val getterName = RdmaBridgeNames.getter(prop.name)
             out.write("""    {
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$getterName"), 0,
             [](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) -> jsi::Value {
-                return ${info.className}_$getterName(r, thisVal);
+                return ${info.proxyName}_$getterName(r, thisVal);
             });
         proto.setProperty(rt, "$getterName", std::move(fn));
     }
 """)
             if (prop.isMutable) {
-                val setterName = "set${prop.name.replaceFirstChar { it.uppercase() }}"
+                val setterName = RdmaBridgeNames.setter(prop.name)
                 out.write("""    {
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$setterName"), 1,
             [](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) -> jsi::Value {
-                return ${info.className}_$setterName(r, thisVal, args, count);
+                return ${info.proxyName}_$setterName(r, thisVal, args, count);
             });
         proto.setProperty(rt, "$setterName", std::move(fn));
     }
 """)
             }
         }
-        out.write("    g_${info.className}Proto = new jsi::Object(std::move(proto));\n}\n\n")
+        out.write("    g_${info.proxyName}Proto = new jsi::Object(std::move(proto));\n}\n\n")
 
         // create instance
-        out.write("""jsi::Object create${info.className}Instance(jsi::Runtime& rt, const jsi::Value* args, size_t count) {
+        out.write("""jsi::Object create${info.proxyName}Instance(jsi::Runtime& rt, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(rt, argv, count, ${(info.constructors.firstOrNull()?.parameters?.indexOfLast { !it.hasDefault } ?: -1) + 1});
     void* handle = nullptr;
 """)
         if (info.constructors.any { it.parameters.any { p -> p.hasDefault } }) {
@@ -535,7 +544,7 @@ void register${info.className}Bridge(jsi::Runtime& rt) {
                     } else if (param.isMap) {
                         out.write("        arg_${param.name} = materializeMap(rt, argObj, \"${param.mapKeyType ?: ""}\", \"${param.mapValueType ?: ""}\");\n")
                     } else {
-                        out.write("        auto argState = std::static_pointer_cast<${rdmaClassByName(param.type, allClasses)?.className?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(rt));\n")
+                        out.write("        auto argState = std::static_pointer_cast<${rdmaClassByName(param.type, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(rt));\n")
                         out.write("        if (argState) arg_${param.name} = argState->handle();\n")
                     }
                     out.write("    }\n")
@@ -573,14 +582,14 @@ void register${info.className}Bridge(jsi::Runtime& rt) {
                 addAll(argNames)
                 if (hasDefaults) add("mask")
             }.joinToString(", ")
-            out.write("    handle = ${cFn(info.className + "_new")}($callArgs);\n")
+            out.write("    handle = ${names.symbol("ctor", info.qualifiedName)}($callArgs);\n")
         }
-        out.write("    return create${info.className}Wrapper(rt, handle);\n}\n\n")
+        out.write("    return create${info.proxyName}Wrapper(rt, handle);\n}\n\n")
 
         // wrapper
-        out.write("""jsi::Object create${info.className}Wrapper(jsi::Runtime& rt, void* handle) {
-    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.className}Proto));
-    jsObj.setNativeState(rt, std::make_shared<${info.className}NativeState>(handle));
+        out.write("""jsi::Object create${info.proxyName}Wrapper(jsi::Runtime& rt, void* handle) {
+    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.proxyName}Proto));
+    jsObj.setNativeState(rt, std::make_shared<${info.proxyName}NativeState>(handle));
     return jsObj;
 }
 
@@ -616,6 +625,8 @@ $nsClose} // namespace rdma
         val cpp = output("RdmaBridge$fileSuffix.cpp", "RdmaBridge$fileSuffix.cpp").bufferedWriter()
         cpp.write("""#include "RdmaBridge$fileSuffix.h"
 #include "RdmaCAbi$fileSuffix.h"
+#include <RdmaPackageObject.h>
+#include <RdmaHostArgs.h>
 #include "RdmaWidgetBridge$fileSuffix.h"
 #include "RdmaVtable.h"
 #include "RdmaNativeStateCAbi.h"
@@ -625,7 +636,7 @@ $nsClose} // namespace rdma
 
 """)
         for (info in infos) {
-            cpp.write("#include \"${info.className}Proxy.h\"\n")
+            cpp.write("#include \"${info.proxyName}Proxy.h\"\n")
         }
         cpp.write("""
 namespace facebook {
@@ -652,18 +663,18 @@ $nsOpen
         // invalid name surfaces as a kernel-side error via checkKotlinError.
         for (e in enums) {
             cpp.write("""
-static jsi::Value rdma_enum_${e.enumName}_ordinal(jsi::Runtime& r, const jsi::Value* args, size_t count) {
+static jsi::Value js_${names.symbol("ordinal", e.qualifiedName)}(jsi::Runtime& r, const jsi::Value* args, size_t count) {
     if (count < 1) return jsi::Value::undefined();
     std::string name = args[0].isNull() ? "" : args[0].getString(r).utf8(r);
-    auto result = ${cFn(e.enumName + "_ordinal")}(name.c_str());
+    auto result = ${names.symbol("ordinal", e.qualifiedName)}(name.c_str());
     checkKotlinError(r);
     return jsi::Value((double)result);
 }
 
-static jsi::Value rdma_enum_${e.enumName}_valueof(jsi::Runtime& r, const jsi::Value* args, size_t count) {
+static jsi::Value js_${names.symbol("valueOf", e.qualifiedName)}(jsi::Runtime& r, const jsi::Value* args, size_t count) {
     if (count < 1) return jsi::Value::undefined();
     std::string name = args[0].isNull() ? "" : args[0].getString(r).utf8(r);
-    auto result = ${cFn(e.enumName + "_valueOf")}(name.c_str());
+    auto result = ${names.symbol("valueOf", e.qualifiedName)}(name.c_str());
     checkKotlinError(r);
     return jsi::String::createFromUtf8(r, result);
 }
@@ -673,50 +684,57 @@ static jsi::Value rdma_enum_${e.enumName}_valueof(jsi::Runtime& r, const jsi::Va
         cpp.write("""void installUserBridge(jsi::Runtime& rt, jsi::Object& rdma) {
     LOGI("Initializing RDMA user bridge (C ABI)...");
 """)
-        for (info in infos) {
-            cpp.write("    register${info.className}Bridge(rt);\n")
+        val packages = (infos.map { it.packageName } + functions.map { it.packageName } + enums.map { it.packageName }).distinct()
+        val targets = packages.withIndex().associate { (index, pkg) ->
+            val target = "pkg$index"
+            cpp.write("    auto $target = rdmaPackageObject(rt, \"${RdmaBridgeNames.packageObject(pkg)}\");\n")
+            pkg to target
         }
         for (info in infos) {
-            val createFnName = "create${info.className}"
+            cpp.write("    register${info.proxyName}Bridge(rt);\n")
+        }
+        for (info in infos) {
+            val target = targets.getValue(info.packageName)
+            val createFnName = RdmaBridgeNames.factory(info.className)
             val paramCount = info.constructors.firstOrNull()?.parameters?.size ?: 0
             cpp.write("""
     {
         auto createFn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$createFnName"), $paramCount,
             [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return create${info.className}Instance(r, args, count);
+                return create${info.proxyName}Instance(r, args, count);
             });
-        rdma.setProperty(rt, "$createFnName", std::move(createFn));
+        $target.setProperty(rt, "$createFnName", std::move(createFn));
     }
 """)
         }
         for (fn in functions.filter { !it.suspend }) {
-            cpp.write(functionRegistration(fn))
+            cpp.write(functionRegistration(fn, targets.getValue(fn.packageName)))
         }
         for (fn in functions.filter { it.suspend }) {
-            cpp.write(suspendFunctionRegistration(fn))
+            cpp.write(suspendFunctionRegistration(fn, targets.getValue(fn.packageName)))
         }
         for (info in infos) {
             for (m in info.methods.filter { it.isSuspend }) {
-                cpp.write(suspendMethodRegistration(info, m))
+                cpp.write(suspendMethodRegistration(info, m, targets.getValue(info.packageName)))
             }
         }
         for (info in infos) {
             for (static in info.statics) {
-                cpp.write(staticRegistration(info, static))
+                cpp.write(staticRegistration(info, static, targets.getValue(info.packageName)))
             }
         }
-        for (e in enumInfos) {
-            val jsBase = e.enumName.replaceFirstChar { it.lowercase() }
-            for (suffix in listOf("Ordinal", "ValueOf")) {
+        for (e in enums) {
+            val target = targets.getValue(e.packageName)
+            for ((operation, key) in listOf("ordinal" to RdmaBridgeNames.enumOrdinal(e.enumName), "valueOf" to RdmaBridgeNames.enumValueOf(e.enumName))) {
                 cpp.write("""
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "$jsBase$suffix"), 1,
+            rt, jsi::PropNameID::forAscii(rt, "$key"), 1,
             [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_enum_${e.enumName}_${suffix.lowercase()}(r, args, count);
+                return js_${names.symbol(operation, e.qualifiedName)}(r, args, count);
             });
-        rdma.setProperty(rt, "$jsBase$suffix", std::move(fn));
+        $target.setProperty(rt, "$key", std::move(fn));
     }
 """)
             }
@@ -734,9 +752,9 @@ static jsi::Value rdma_enum_${e.enumName}_valueof(jsi::Runtime& r, const jsi::Va
         for (info in infos) {
             val openMethodCount = info.methods.count { it.isOpen }
             cpp.write("""
-    if (className == "${info.className}") {
+    if (className == "${info.qualifiedName}") {
         const jsi::Value* argsPtr = argsVec.empty() ? nullptr : argsVec.data();
-        auto jsObj = create${info.className}Instance(rt, argsPtr, argCount);
+        auto jsObj = create${info.proxyName}Instance(rt, argsPtr, argCount);
         auto* vt = new RdmaVtable(&rt, ${openMethodCount});
         auto objNames = overrides.getPropertyNames(rt);
         for (size_t i = 0; i < objNames.size(rt); i++) {
@@ -747,8 +765,8 @@ static jsi::Value rdma_enum_${e.enumName}_valueof(jsi::Runtime& r, const jsi::Va
                 cpp.write("            if (name == \"${method.name}\") vt->entries[${method.vtableId}] = std::make_shared<jsi::Function>(std::move(func));\n")
             }
             cpp.write("""        }
-        auto state = std::static_pointer_cast<${info.className}NativeState>(jsObj.getNativeState(rt));
-        ${cFn(info.className + "_setVtable")}(state->handle(), (void*)vt);
+        auto state = std::static_pointer_cast<${info.proxyName}NativeState>(jsObj.getNativeState(rt));
+        ${names.symbol("vt", info.qualifiedName)}(state->handle(), (void*)vt);
         state->vtable_ = vt;
         return jsObj;
     }
@@ -759,11 +777,11 @@ static jsi::Value rdma_enum_${e.enumName}_valueof(jsi::Runtime& r, const jsi::Va
 
 jsi::Value wrapUserObject(jsi::Runtime& rt, void* handle) {
     if (!handle) return jsi::Value::null();
-    int32_t typeId = ${cFn("typeIdOf")}(handle);
+    int32_t typeId = ${CAbi.typeIdOf(moduleId)}(handle);
     switch (typeId) {
 """)
         infos.forEachIndexed { i, info ->
-            cpp.write("        case $i: return create${info.className}Wrapper(rt, handle);\n")
+            cpp.write("        case $i: return create${info.proxyName}Wrapper(rt, handle);\n")
         }
         cpp.write("""        default: return jsi::Value::undefined();
     }
@@ -795,7 +813,8 @@ $nsClose} // namespace rdma
 
     private fun functionImpl(fn: RdmaFunctionInfo, allClasses: List<RdmaClassInfo>): String {
         val sb = StringBuilder()
-        sb.append("""static jsi::Value rdma_fn_${fn.name}(jsi::Runtime& r, const jsi::Value* args, size_t count) {
+        sb.append("""static jsi::Value js_${names.symbol("fn", fn.qualifiedName)}(jsi::Runtime& r, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${fn.parameters.indexOfLast { !it.hasDefault } + 1});
 """)
         val hasDefaults = fn.parameters.any { it.hasDefault }
         if (hasDefaults) sb.append("    int32_t mask = 0;\n")
@@ -838,7 +857,7 @@ $nsClose} // namespace rdma
                     } else {
                         sb.append("    void* arg_${p.name} = nullptr;\n")
                         sb.append("    if (!args[$idx].isUndefined() && !args[$idx].isNull() && args[$idx].isObject()) {\n")
-                        sb.append("        auto argState = std::static_pointer_cast<${rdmaClassByName(ty.fqn, allClasses)?.className?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(args[$idx].asObject(r).getNativeState(r));\n")
+                        sb.append("        auto argState = std::static_pointer_cast<${rdmaClassByName(ty.fqn, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(args[$idx].asObject(r).getNativeState(r));\n")
                         sb.append("        if (argState) arg_${p.name} = argState->handle();\n")
                         sb.append("    }\n")
                         if (guarded) sb.append("    if (args[$idx].isUndefined()) mask |= (1 << $idx);\n")
@@ -865,7 +884,7 @@ $nsClose} // namespace rdma
                 }
                 is RdmaType.FunctionType -> {
                     val decl = "int64_t cpp_${p.name}"
-                    val extract = "cpp_${p.name} = (int64_t)args[$idx].getNumber();"
+                    val extract = "cpp_${p.name} = args[$idx].isNumber() ? (int64_t)args[$idx].getNumber() : 0;"
                     emitParam(sb, idx, "$decl = 0;", extract, guarded, "$decl = 0;")
                     argNames.add("cpp_${p.name}")
                 }
@@ -876,7 +895,7 @@ $nsClose} // namespace rdma
             addAll(argNames)
             if (hasDefaults) add("mask")
         }.joinToString(", ")
-        val call = "${cFn(fn.name)}($callArgs)"
+        val call = "${names.symbol("fn", fn.qualifiedName)}($callArgs)"
         when (val ty = fn.returnType.type) {
             is RdmaType.UnitType -> sb.append("    $call;\n    checkKotlinError(r);\n    return jsi::Value::undefined();\n")
             is RdmaType.Primitive -> {
@@ -890,8 +909,8 @@ $nsClose} // namespace rdma
                 } else {
                     val rdma = rdmaClassByName(ty.fqn, allClasses)
                     sb.append("    void* jret = $call;\n    checkKotlinError(r);\n")
-                    if (rdma != null) sb.append("    return create${rdma.className}Wrapper(r, jret);\n")
-                    else sb.append("    return wrapUserObject(r, jret);\n")
+                    if (rdma != null) sb.append("    return create${rdma.proxyName}Wrapper(r, jret);\n")
+                    else sb.append("    return wrapAnyCAbi(r, nullptr, jret);\n")
                 }
             }
             is RdmaType.ListType -> {
@@ -952,14 +971,14 @@ $nsClose} // namespace rdma
         is RdmaType.FunctionType -> "kotlin.Any"
     }
 
-    private fun functionRegistration(fn: RdmaFunctionInfo): String = """
+    private fun functionRegistration(fn: RdmaFunctionInfo, target: String): String = """
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "${fn.name}"), ${fn.parameters.size},
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.function(fn.name)}"), ${fn.parameters.size},
             [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_fn_${fn.name}(r, args, count);
+                return js_${names.symbol("fn", fn.qualifiedName)}(r, args, count);
             });
-        rdma.setProperty(rt, "${fn.name}", std::move(fn));
+        $target.setProperty(rt, "${RdmaBridgeNames.function(fn.name)}", std::move(fn));
     }
 """
 
@@ -968,7 +987,8 @@ $nsClose} // namespace rdma
     private fun suspendFunctionImpl(fn: RdmaFunctionInfo, allClasses: List<RdmaClassInfo>): String {
         val sb = StringBuilder()
         val hasDefaults = fn.parameters.any { it.hasDefault }
-        sb.append("""static jsi::Value rdma_suspend_${fn.name}(jsi::Runtime& r, const jsi::Value* args, size_t count) {
+        sb.append("""static jsi::Value js_${names.symbol("async", fn.qualifiedName)}(jsi::Runtime& r, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${fn.parameters.indexOfLast { !it.hasDefault } + 2});
     int64_t completionId = (int64_t)args[0].getNumber();
     rdmaRegisterSuspendResultType(completionId, "${typeName(fn.returnType)}");
 """)
@@ -982,7 +1002,7 @@ $nsClose} // namespace rdma
             if (hasDefaults) add("mask")
         }
         val suffix = if (callArgs.isEmpty()) "completionId" else "completionId, ${callArgs.joinToString(", ")}"
-        sb.append("    ${cFn(fn.name + "Async")}($suffix);\n")
+        sb.append("    ${names.symbol("async", fn.qualifiedName)}($suffix);\n")
         sb.append("    return jsi::Value::undefined();\n}\n\n")
         return sb.toString()
     }
@@ -990,7 +1010,8 @@ $nsClose} // namespace rdma
     private fun suspendMethodImpl(cls: RdmaClassInfo, m: MethodInfo, allClasses: List<RdmaClassInfo>): String {
         val sb = StringBuilder()
         val hasDefaults = m.parameters.any { it.hasDefault }
-        sb.append("""static jsi::Value rdma_suspend_${cls.className}_${m.name}(jsi::Runtime& r, const jsi::Value* args, size_t count) {
+        sb.append("""static jsi::Value js_${names.symbol("asyncMethod", cls.qualifiedName, m.name)}(jsi::Runtime& r, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${m.parameters.indexOfLast { !it.hasDefault } + 3});
     int64_t completionId = (int64_t)args[0].getNumber();
     rdmaRegisterSuspendResultType(completionId, "${methodTypeDesc(m)}");
     void* receiver = nullptr;
@@ -1009,7 +1030,7 @@ $nsClose} // namespace rdma
             if (hasDefaults) add("mask")
         }
         val suffix = if (callArgs.isEmpty()) "completionId, receiver" else "completionId, receiver, ${callArgs.joinToString(", ")}"
-        sb.append("    ${cFn(cls.className + "_" + m.name + "Async")}($suffix);\n")
+        sb.append("    ${names.symbol("asyncMethod", cls.qualifiedName, m.name)}($suffix);\n")
         sb.append("    return jsi::Value::undefined();\n}\n\n")
         return sb.toString()
     }
@@ -1053,7 +1074,7 @@ $nsClose} // namespace rdma
                 } else {
                     sb.append("    void* arg_${p.name} = nullptr;\n")
                     sb.append("    if (!args[$argIdx].isUndefined() && !args[$argIdx].isNull() && args[$argIdx].isObject()) {\n")
-                    sb.append("        auto argState = std::static_pointer_cast<${rdmaClassByName(ty.fqn, allClasses)?.className?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(args[$argIdx].asObject(r).getNativeState(r));\n")
+                    sb.append("        auto argState = std::static_pointer_cast<${rdmaClassByName(ty.fqn, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(args[$argIdx].asObject(r).getNativeState(r));\n")
                     sb.append("        if (argState) arg_${p.name} = argState->handle();\n")
                     sb.append("    }\n")
                     guard()
@@ -1080,7 +1101,7 @@ $nsClose} // namespace rdma
             }
             is RdmaType.FunctionType -> {
                 sb.append("    int64_t cpp_${p.name} = 0;\n")
-                sb.append("    if (!args[$argIdx].isUndefined()) cpp_${p.name} = (int64_t)args[$argIdx].getNumber();\n")
+                sb.append("    if (args[$argIdx].isNumber()) cpp_${p.name} = (int64_t)args[$argIdx].getNumber();\n")
                 guard()
                 argNames.add("cpp_${p.name}")
             }
@@ -1146,25 +1167,25 @@ $nsClose} // namespace rdma
         }
     }
 
-    private fun suspendFunctionRegistration(fn: RdmaFunctionInfo): String = """
+    private fun suspendFunctionRegistration(fn: RdmaFunctionInfo, target: String): String = """
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "_${fn.name}Async"), ${fn.parameters.size + 1},
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.async(fn.name)}"), ${fn.parameters.size + 1},
             [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_suspend_${fn.name}(r, args, count);
+                return js_${names.symbol("async", fn.qualifiedName)}(r, args, count);
             });
-        rdma.setProperty(rt, "_${fn.name}Async", std::move(fn));
+        $target.setProperty(rt, "${RdmaBridgeNames.async(fn.name)}", std::move(fn));
     }
 """
 
-    private fun suspendMethodRegistration(cls: RdmaClassInfo, m: MethodInfo): String = """
+    private fun suspendMethodRegistration(cls: RdmaClassInfo, m: MethodInfo, target: String): String = """
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "_${cls.className}_${m.name}Async"), ${m.parameters.size + 2},
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.asyncMethod(cls.className, m.name)}"), ${m.parameters.size + 2},
             [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_suspend_${cls.className}_${m.name}(r, args, count);
+                return js_${names.symbol("asyncMethod", cls.qualifiedName, m.name)}(r, args, count);
             });
-        rdma.setProperty(rt, "_${cls.className}_${m.name}Async", std::move(fn));
+        $target.setProperty(rt, "${RdmaBridgeNames.asyncMethod(cls.className, m.name)}", std::move(fn));
     }
 """
 
@@ -1175,10 +1196,10 @@ $nsClose} // namespace rdma
     }
 
     private fun staticJsName(info: RdmaClassInfo, static: StaticInfo): String =
-        info.className.replaceFirstChar { it.lowercase() } + static.name.replaceFirstChar { it.uppercase() }
+        RdmaBridgeNames.staticMember(info.className, static.name)
 
     private fun staticImpl(info: RdmaClassInfo, static: StaticInfo, allClasses: List<RdmaClassInfo>): String {
-        val call = "${cFn(info.className + "_get" + static.name.replaceFirstChar { it.uppercase() })}()"
+        val call = "${names.symbol("static", info.qualifiedName, static.name)}()"
         val body = when {
             static.type == "kotlin.String" -> "    auto jret = $call;\n    checkKotlinError(r);\n    return rdmaCStrToJs(r, jret);\n"
             isEnumType(static.type) -> "    auto jret = $call;\n    checkKotlinError(r);\n    return jsi::String::createFromUtf8(r, jret);\n"
@@ -1187,25 +1208,25 @@ $nsClose} // namespace rdma
             static.type == "kotlin.Long" -> "    auto jret = $call;\n    checkKotlinError(r);\n    return rdmaLongToJs(r, (long long)jret);\n"
             isObjectRef(static.type) -> {
                 val rdma = rdmaClassByName(static.type, allClasses)
-                if (rdma != null) "    void* jret = $call;\n    checkKotlinError(r);\n    return create${rdma.className}Wrapper(r, jret);\n"
-                else "    void* jret = $call;\n    checkKotlinError(r);\n    return wrapUserObject(r, jret);\n"
+                if (rdma != null) "    void* jret = $call;\n    checkKotlinError(r);\n    return create${rdma.proxyName}Wrapper(r, jret);\n"
+                else "    void* jret = $call;\n    checkKotlinError(r);\n    return wrapAnyCAbi(r, nullptr, jret);\n"
             }
             else -> "    auto jret = $call;\n    checkKotlinError(r);\n    return jsi::Value(jret);\n"
         }
         return """
-static jsi::Value rdma_static_${info.className}_${static.name}(jsi::Runtime& r) {
+static jsi::Value js_${names.symbol("static", info.qualifiedName, static.name)}(jsi::Runtime& r) {
 $body}
 """
     }
 
-    private fun staticRegistration(info: RdmaClassInfo, static: StaticInfo): String = """
+    private fun staticRegistration(info: RdmaClassInfo, static: StaticInfo, target: String): String = """
     {
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "${staticJsName(info, static)}"), 0,
             [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_static_${info.className}_${static.name}(r);
+                return js_${names.symbol("static", info.qualifiedName, static.name)}(r);
             });
-        rdma.setProperty(rt, "${staticJsName(info, static)}", std::move(fn));
+        $target.setProperty(rt, "${staticJsName(info, static)}", std::move(fn));
     }
 """
 }

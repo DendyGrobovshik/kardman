@@ -23,11 +23,8 @@ import java.io.File
 data class SourceEdit(val start: Int, val end: Int, val replacement: String)
 
 data class RdmaSubclass(
-    val simpleName: String,
-    val qualifiedName: String,
-    val parentSimpleName: String,
+    val parentQualifiedName: String,
     val overrides: List<Pair<String, String>>,
-    val parentQualifiedName: String = parentSimpleName,
 )
 
 /** Generated files of earlier toolchains that the stubs replace; removed on flush. */
@@ -107,6 +104,7 @@ object RdmaPluginTransformState {
         floorMap: Map<String, Int>,
         declaredMinHost: Int = 0,
     ) {
+        reset()
         this.declaredMinHost = declaredMinHost
         outputDir?.let { this.outputDir = it }
         pluginPackage?.let { this.pluginPackage = it }
@@ -118,7 +116,6 @@ object RdmaPluginTransformState {
         builtAgainstToolchain?.let { this.builtAgainstToolchain = it }
         this.moduleDeps = moduleDeps
         this.floorMap = floorMap
-        usedSymbols.clear()
         val allTypes = mutableListOf<RdmaPluginType>()
         val allFunctions = mutableListOf<RdmaPluginFunction>()
         val allEnums = mutableListOf<RdmaPluginEnum>()
@@ -204,7 +201,7 @@ object RdmaPluginTransformState {
             val overridesJs = subclass.overrides.joinToString(", ") { (n, b) -> "$n: function() { return $b; }" }
             val replacement = buildString {
                 append("js(\"\"\"RDMA.createWithOverrides('")
-                append(subclass.parentSimpleName)
+                append(subclass.parentQualifiedName)
                 append("', [")
                 append(call.argTexts.joinToString(", "))
                 append("], { ")
@@ -271,7 +268,8 @@ object RdmaPluginTransformState {
         // Emit every plugin source file: edited ones get the rewrites applied, and
         // untouched files (plain data classes / helpers with no @RDMA usage) are
         // copied verbatim so they remain available to the JS compilation.
-        for ((path, text) in fileTexts) {
+        for ((index, entry) in fileTexts.toSortedMap().entries.withIndex()) {
+            val (path, text) = entry
             val sourceFile = File(path)
             val fileEdits = edits[path].orEmpty()
             val content = if (fileEdits.isEmpty()) {
@@ -286,7 +284,7 @@ object RdmaPluginTransformState {
                 }
                 sb.toString()
             }
-            val outName = sourceFile.nameWithoutExtension + "_rdma.kt"
+            val outName = "${index}_${sourceFile.nameWithoutExtension}_rdma.kt"
             outDir.mkdirs()
             File(outDir, outName).writeText(content)
         }
@@ -297,7 +295,7 @@ object RdmaPluginTransformState {
     /**
      * The plugin's typed view of the kernel (docs/design/runtime_rework.md §5.0): one
      * file of `inline` stubs per kernel package, so plugin source compiles to JS
-     * unchanged while emitting exactly call form v1.
+     * unchanged while calling the package bridge.
      */
     private fun writeKernelStubs(outDir: File) {
         val files = RdmaKernelStubGenerator(rawManifests, pluginId, pluginPackage, registerComponentFqn).generate()
@@ -336,6 +334,8 @@ object RdmaPluginTransformState {
     }
 
     fun reset() {
+        usedSymbols.clear()
+        subclasses.clear()
         fileTexts.clear()
         edits.clear()
         constructorCalls.clear()

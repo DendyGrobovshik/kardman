@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaParameterInfo
 import io.github.dendygrobovshik.kardman.types.RdmaType
@@ -25,6 +26,8 @@ import kotlin.test.assertContains
 import kotlin.test.assertTrue
 
 class RdmaWidgetGeneratorTest {
+
+    private fun id(name: String, pkg: String = "com.example.kernel") = RdmaBridgeNames.nativeId(pkg, name)
 
     private fun textWidget() = RdmaFunctionInfo(
         name = "Text",
@@ -53,12 +56,30 @@ class RdmaWidgetGeneratorTest {
     }
 
     @Test
+    fun `same widget name in different Kotlin packages registers separate native entries`() {
+        val widgets = listOf("pkg.a", "pkg.A").map { pkg ->
+            textWidget().copy(qualifiedName = "$pkg.Text", facadeClass = "$pkg.WidgetsKt")
+        }
+        val (cpp, kt) = generate(widgets)
+        val bridge = cpp.getValue("RdmaWidgetBridge.cpp")
+        assertTrue(kt.keys.map { it.lowercase() }.distinct().size == kt.size)
+        for ((index, widget) in widgets.sortedBy { it.qualifiedName }.withIndex()) {
+            val pkg = widget.qualifiedName.substringBeforeLast('.')
+            val entry = "w$index"
+            val source = kt.values.single { "fun $entry(" in it }
+            assertContains(source, "${widget.qualifiedName}(")
+            assertContains(bridge, "g_widgetCache.widget_${id("Text", pkg)} = env->GetStaticMethodID(g_widgetCache.entriesClass, \"$entry\"")
+            assertContains(bridge, "pkg_${id("exports", pkg)}.setProperty(rt, \"${RdmaBridgeNames.widget("Text")}\"")
+        }
+    }
+
+    @Test
     fun `kotlin entry types and imports RDMA ref params`() {
         val (_, kt) = generate(listOf(textWidget()))
-        val entries = kt["RdmaWidgetEntries.kt"] ?: error("RdmaWidgetEntries.kt not generated")
+        val entries = kt.values.single()
         assertContains(entries, "import com.example.kernel.Color")
         assertContains(entries, "import com.example.kernel.Dp")
-        assertContains(entries, "fun composeText(_p0: String?, _p1: Color?, _p2: Dp?) {")
+        assertContains(entries, "fun w0(_p0: String?, _p1: com.example.kernel.Color?, _p2: com.example.kernel.Dp?) {")
         assertContains(entries, "color = color")
     }
 
@@ -123,8 +144,8 @@ class RdmaWidgetGeneratorTest {
             returnType = RdmaTypeRef(RdmaType.UnitType),
         )
         val (cpp, kt) = generate(listOf(widget))
-        val entries = kt["RdmaWidgetEntries.kt"] ?: error("RdmaWidgetEntries.kt not generated")
-        assertContains(entries, "fun composeNavigationPanel(_p0: String?, _p1: List<String>?, _p2: List<Long>?, _p3: Long)")
+        val entries = kt.values.single()
+        assertContains(entries, "fun w0(_p0: String?, _p1: List<String>?, _p2: List<Long>?, _p3: Long)")
         // Composition-owned block holders (docs/design/runtime_rework.md §4.4).
         assertContains(entries, "val actions: List<() -> Unit> = rdmaRememberCallbackList(_p2!!)")
         assertContains(entries, "actionLabels = actionLabels")
@@ -147,12 +168,12 @@ class RdmaWidgetGeneratorTest {
             returnType = RdmaTypeRef(RdmaType.UnitType),
         )
         val (cpp, kt) = generate(listOf(spacer))
-        val entries = kt["RdmaWidgetEntries.kt"] ?: error("not generated")
+        val entries = kt.values.single()
         // A boxed `Double?` here made the JNI lookup `(DD...)V` fail at startup.
-        assertContains(entries, "fun composeSpacer(_p0: Double, _p1: Double)")
+        assertContains(entries, "fun w0(_p0: Double, _p1: Double)")
         assertContains(entries, "val width: Double = _p0\n")
         val bridge = cpp["RdmaWidgetBridge.cpp"] ?: error("not generated")
-        assertContains(bridge, "\"composeSpacer\", \"(DDLandroidx/compose/runtime/Composer;I)V\"")
+        assertContains(bridge, "\"w0\", \"(DDLandroidx/compose/runtime/Composer;I)V\"")
     }
 
     @Test
@@ -169,8 +190,8 @@ class RdmaWidgetGeneratorTest {
             returnType = RdmaTypeRef(RdmaType.UnitType),
         )
         val (cpp, kt) = generate(listOf(widget))
-        val entries = kt["RdmaWidgetEntries.kt"] ?: error("not generated")
-        assertContains(entries, "fun composeTextWithDefault(_p0: String?, _p1: Long, mask: Int) {")
+        val entries = kt.values.single()
+        assertContains(entries, "fun w0(_p0: String?, _p1: Long, mask: Int) {")
         assertContains(entries, "val text: String = if (mask and 1 != 0) (\"default\") else _p0!!")
         assertContains(entries, "val content: @Composable () -> Unit")
         assertContains(entries, "content = {}")
@@ -184,7 +205,7 @@ class RdmaWidgetGeneratorTest {
 
     @Test
     fun `defaulted modifier ref and callback params resolve via mask`() {
-        // The Compose shape: `Button(text, modifier: Modifier = Modifier(), onClick: () -> Unit = {})`.
+        // The Compose shape: `Button(text, modifier: com.example.kernel.Modifier = Modifier(), onClick: () -> Unit = {})`.
         val widget = RdmaFunctionInfo(
             name = "Button",
             qualifiedName = "com.example.kernel.Button",
@@ -198,10 +219,10 @@ class RdmaWidgetGeneratorTest {
             returnType = RdmaTypeRef(RdmaType.UnitType),
         )
         val (_, kt) = generate(listOf(widget))
-        val entries = kt["RdmaWidgetEntries.kt"] ?: error("not generated")
-        assertContains(entries, "fun composeButton(_p0: String?, _p1: Modifier?, _p2: Long, mask: Int) {")
+        val entries = kt.values.single()
+        assertContains(entries, "fun w0(_p0: String?, _p1: com.example.kernel.Modifier?, _p2: Long, mask: Int) {")
         // An omitted modifier is built on the kernel side: no crossing for the default.
-        assertContains(entries, "val modifier: Modifier = if (mask and 2 != 0) (Modifier()) else _p1!!")
+        assertContains(entries, "val modifier: com.example.kernel.Modifier = if (mask and 2 != 0) (Modifier()) else _p1!!")
         assertContains(entries, "val onClick: () -> Unit = if (mask and 4 != 0) ({}) else rdmaRememberCallback0(_p2)")
     }
 }

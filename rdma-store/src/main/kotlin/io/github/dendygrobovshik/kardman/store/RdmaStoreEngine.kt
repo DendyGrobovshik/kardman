@@ -33,10 +33,8 @@ object RdmaStoreEngine {
     const val USAGE_THRESHOLD: Double = 0.0001 // 0.01%
 
     /**
-     * The newest compatible release on host [hostVersion] (`minHost ≤ H`) and, when
-     * [hostGeneration] is non-blank, the matching toolchain generation
-     * (`builtAgainstToolchain == hostGeneration`), or null. A blank generation skips the
-     * generation filter (legacy hosts / bundles not yet tagged).
+     * The newest compatible release on host [hostVersion] (`minHost ≤ H`) and the matching toolchain generation
+     * (`builtAgainstToolchain == hostGeneration`), or null. An untagged host uses untagged bundles.
      */
     fun resolveNewest(
         releases: List<PluginRelease>,
@@ -45,7 +43,7 @@ object RdmaStoreEngine {
     ): PluginRelease? =
         releases
             .filter { it.contract.minHost <= hostVersion }
-            .filter { hostGeneration.isBlank() || it.contract.builtAgainstToolchain == hostGeneration }
+            .filter { it.contract.builtAgainstToolchain == hostGeneration }
             .maxByOrNull { it.contract.version }
 
     /** The worst state among a collection (enum ordinals: CURRENT < AGING < AT_RISK < BROKEN). */

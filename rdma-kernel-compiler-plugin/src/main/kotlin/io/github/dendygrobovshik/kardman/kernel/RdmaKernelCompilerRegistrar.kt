@@ -185,7 +185,6 @@ class RdmaKernelGenerationExtension(
         val widgets = functions.filter { it.composable }
         val pkg = kernelPackage ?: "com.example.kernel"
         val modId = moduleId ?: ""
-
         // The Composer proxy is part of the base protocol and does not depend on any
         // @RDMA class/function, so it is always regenerated (and version-checked against
         // the resolved `androidx.compose.runtime.Composer` IR). The backend picks the
@@ -261,7 +260,7 @@ class RdmaKernelGenerationExtension(
             // JVM-side async bridge wrappers for @RDMA suspend functions/methods,
             // compiled into the app (the widget-kotlin dir is added as an app source dir).
             kotlinOutputDir?.let { dir ->
-                RdmaSuspendBridgeGenerator(pkg) { fileName, _ ->
+                RdmaSuspendBridgeGenerator(pkg, modId) { fileName, _ ->
                     File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
                 }.generate(classInfos, functions)
             }
@@ -269,7 +268,7 @@ class RdmaKernelGenerationExtension(
             // computes a bitmask of omitted trailing parameters and calls these wrappers, which
             // evaluate the defaults natively before delegating to the original declaration.
             kotlinOutputDir?.let { dir ->
-                RdmaDefaultWrapperGenerator(pkg) { fileName, _ ->
+                RdmaDefaultWrapperGenerator(pkg, modId) { fileName, _ ->
                     File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
                 }.generate(classInfos, functions)
             }
@@ -285,7 +284,8 @@ class RdmaKernelGenerationExtension(
             // hash, signature and uses — the input of kernel releases. Per platform, because
             // `actual` implementations differ (and so do their hashes).
             val index = RdmaSymbolIndexer.index(moduleFragment)
-            val analysis = RdmaAnalysis(moduleId ?: "", index.declarations, index.uses, index.polyfills)
+            val declarations = RdmaClassPolyfills.describe(index.declarations, classInfos, enums)
+            val analysis = RdmaAnalysis(moduleId ?: "", declarations, index.uses, index.polyfills, index.bridgeFunctions)
             val analysisJson = Json.encodeToString(RdmaAnalysis.serializer(), analysis)
             val platform = if (isCapi) "ios" else "android"
             File(dir, "kernel_manifest_$platform.json").also { it.parentFile.mkdirs() }.writeText(analysisJson)

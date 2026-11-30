@@ -20,11 +20,14 @@ package org.example
 import com.example.kernel.RdmaHost
 import androidx.compose.ui.window.ComposeUIViewController
 import com.example.kernel.internal.services.installStore
+import com.example.kernel.internal.services.syncKernelFromStore
 import io.github.dendygrobovshik.kardman.runtime.RdmaBridge
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
 import org.example.ios.rdma_userBridgeInstall
 import org.example.ui.DemoShell
+import platform.Foundation.NSNotificationCenter
+import platform.UIKit.UIApplicationDidBecomeActiveNotification
 import platform.Foundation.NSBundle
 import platform.Foundation.NSTemporaryDirectory
 import platform.UIKit.UIViewController
@@ -45,7 +48,11 @@ fun MainViewController(): UIViewController {
     rdma_userBridgeInstall()
     RdmaBridge.nativeInit()
     loadBundles()
-    installStore("http://localhost:8080", NSTemporaryDirectory() + "rdma", RdmaHost.VERSION)
+    installStore("http://localhost:8080", NSTemporaryDirectory() + "rdma", RdmaHost.VERSION, RdmaHost.GENERATION, RdmaHost.MODULES)
+    NSNotificationCenter.defaultCenter.addObserverForName(UIApplicationDidBecomeActiveNotification, null, null) {
+        syncKernelFromStore()
+    }
+    syncKernelFromStore()
     return ComposeUIViewController { DemoShell() }
 }
 

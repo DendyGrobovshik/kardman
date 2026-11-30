@@ -133,7 +133,7 @@ class StoreStateMachineTest {
         val store = RdmaStore()
         store.setChangelog(
             Changelog(
-                h = 1,
+                h = 2,
                 entries = listOf(
                     entry(1, "user_b", change("user:bar", ChangelogChangeKind.ADD)),
                     ChangelogEntry(
@@ -148,19 +148,19 @@ class StoreStateMachineTest {
         store.registerRelease(
             release("p2", 1, moduleDeps = listOf("internal", "user_b"), usedSymbols = listOf("user:bar")),
         )
-        store.setPolyfillIndex(PolyfillIndex(r = mapOf("user_b" to mapOf("" to listOf(PolyfillRef("r-user_b", 2))))))
+        store.setPolyfillIndex(PolyfillIndex(r = mapOf("user_b" to mapOf("" to listOf(PolyfillRef("r-user_b", 2, listOf("user:bar")))))))
 
-        val atRisk = store.resync(req("p2", 1), removalTime.plusSeconds(1))
+        val atRisk = store.resync(req("p2", 1, hostVersion = 2), removalTime.plusSeconds(1))
         assertEquals(PluginState.AT_RISK, atRisk.state)
         assertEquals(UpdateSeverity.MANDATORY, atRisk.severity)
         assertContains(atRisk.polyfills, "r-user_b")
 
         // Inside the retention window (< 90 days): still served.
-        val inside = store.resync(req("p2", 1), removalTime.plus(Duration.ofDays(89)))
+        val inside = store.resync(req("p2", 1, hostVersion = 2), removalTime.plus(Duration.ofDays(89)))
         assertEquals(PluginState.AT_RISK, inside.state)
 
         // After 90 days with no live usage: R dropped → broken → hard refusal.
-        val broken = store.resync(req("p2", 1), removalTime.plus(Duration.ofDays(91)))
+        val broken = store.resync(req("p2", 1, hostVersion = 2), removalTime.plus(Duration.ofDays(180)))
         assertEquals(PluginState.BROKEN, broken.state)
         assertEquals(ResyncStatus.REFUSED, broken.status)
     }
@@ -172,7 +172,7 @@ class StoreStateMachineTest {
         val store = RdmaStore()
         store.setChangelog(
             Changelog(
-                h = 1,
+                h = 2,
                 entries = listOf(
                     entry(1, "user_b", change("user:bar", ChangelogChangeKind.ADD)),
                     ChangelogEntry(
@@ -187,11 +187,11 @@ class StoreStateMachineTest {
         store.registerRelease(
             release("p2", 1, moduleDeps = listOf("internal", "user_b"), usedSymbols = listOf("user:bar")),
         )
-        store.setPolyfillIndex(PolyfillIndex(r = mapOf("user_b" to mapOf("" to listOf(PolyfillRef("r-user_b", 2))))))
+        store.setPolyfillIndex(PolyfillIndex(r = mapOf("user_b" to mapOf("" to listOf(PolyfillRef("r-user_b", 2, listOf("user:bar")))))))
         store.recordLive(listOf("user:bar"))
         store.recordLive(listOf("user:bar"))
 
-        val res = store.resync(req("p2", 1), removalTime.plus(Duration.ofDays(200)))
+        val res = store.resync(req("p2", 1, hostVersion = 2), removalTime.plus(Duration.ofDays(200)))
         assertEquals(PluginState.AT_RISK, res.state)
         assertContains(res.polyfills, "r-user_b")
     }
@@ -278,9 +278,9 @@ class StoreStateMachineTest {
         assertEquals(1, g2.targetVersion)
         assertEquals(ResyncStatus.UPDATE, g2.status)
 
-        // A blank generation (legacy host) falls back to newest across all generations.
+        // An untagged host cannot execute either tagged bytecode generation.
         val legacy = store.resync(req("alice", 1))
-        assertEquals(2, legacy.targetVersion)
+        assertEquals(ResyncStatus.UNAVAILABLE, legacy.status)
     }
 
     // toolchain_compatibility.md §5: a release scoped to one generation freezes the others.

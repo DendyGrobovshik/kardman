@@ -97,6 +97,15 @@ widget ([kernel_codegen.md](kernel_codegen.md#widget-entries)). Lambdas are reme
 block id (`rdmaRememberContent*`, `rdmaRememberCallback*`, `rdmaRememberCallbackList`), so a
 stable plugin lambda keeps the widget skippable ([blocks_and_lambdas.md](blocks_and_lambdas.md)).
 
+A plugin entry module declares its ID before `main`, including when its new version has zero
+components. During bundle evaluation both hosts stage registrations. A successful update replaces
+the complete set for each participating plugin and notifies Compose once. An exception discards
+the staged registrations. Already retained blocks live until their compositions release them.
+
+The host checks the supplied argument count against the component's registered descriptors before
+appending the Composer and changed mask. A mismatch reports an `IllegalArgumentException` to the
+plugin exception handler and skips that invocation.
+
 ## State
 
 `RDMA.mutableStateOf(v, desc)` creates a native `SnapshotMutableState` and returns a state

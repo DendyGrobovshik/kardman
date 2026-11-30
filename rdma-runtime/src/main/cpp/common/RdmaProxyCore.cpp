@@ -133,14 +133,14 @@ const char* kHelpersSource = R"JS((function (iterParent, entryParent) {
     var i = this.$i;
     if (i >= this.$a.length) throw new Error('NoSuchElementException');
     this.$l = i;
-    this.$i = i + 1;
-    return this.$a[i];
+    this.$i = i + this.$step;
+    return this.$a[this.$i - 1];
   };
   iterProto.remove = function () {
     var l = this.$l;
     if (l < 0) throw new Error('IllegalStateException: next() has not been called');
     this.$r(this.$o, l, this.$a);
-    this.$a.splice(l, 1);
+    this.$a.splice(l, this.$step);
     this.$i = l;
     this.$l = -1;
   };
@@ -154,10 +154,14 @@ const char* kHelpersSource = R"JS((function (iterParent, entryParent) {
     return old;
   };
   entryProto.equals = function (o) {
+    if (typeof entryParent.equals === 'function') return entryParent.equals.call(this, o);
     if (o == null || typeof o.$keyOf !== 'function') return false;
     return eq(this.$k, o.$keyOf()) && eq(this.$v, o.$valueOf());
   };
-  entryProto.hashCode = function () { return hash(this.$k) ^ hash(this.$v); };
+  entryProto.hashCode = function () {
+    if (typeof entryParent.hashCode === 'function') return entryParent.hashCode.call(this);
+    return hash(this.$k) ^ hash(this.$v);
+  };
   entryProto.toString = function () { return String(this.$k) + '=' + String(this.$v); };
   entryProto.$keyOf = function () { return this.$k; };
   entryProto.$valueOf = function () { return this.$v; };
@@ -172,6 +176,8 @@ const char* kHelpersSource = R"JS((function (iterParent, entryParent) {
     entryProto: entryProto,
     makeIter: function (kind, a, o) {
       var it = Object.create(iterProto);
+      // Values use a flat key/value snapshot: next returns the value, remove uses its key.
+      it.$step = kind === 2 ? 2 : 1;
       it.$a = a; it.$i = 0; it.$l = -1; it.$o = o; it.$r = removers[kind];
       return it;
     },
@@ -195,6 +201,7 @@ struct Registry {
     std::unique_ptr<jsi::Object> stdList, stdIterator, stdMap, stdKeys, stdValues, stdEntries, stdEntry;
     std::vector<std::string> listNames, iteratorNames, mapNames, viewNames, entryNames;
     std::string listCheckIsMutable; // mangled name of the stdlib ArrayList.checkIsMutable
+    std::string entryKey, entryValue;
     std::string mapCheckIsMutable;  // mangled name of the stdlib LinkedHashMap.checkIsMutable
 
     std::array<std::unique_ptr<jsi::Object>, kProtoCount> protos;
@@ -304,6 +311,8 @@ void discover(jsi::Runtime& rt, Registry& r) {
                 for (auto& n : chainNames(rt, r, *r.stdValues)) r.viewNames.push_back(n);
                 for (auto& n : chainNames(rt, r, *r.stdEntries)) r.viewNames.push_back(n);
                 r.entryNames = chainNames(rt, r, *r.stdEntry);
+                r.entryKey = findMangled(r.entryNames, "get_key");
+                r.entryValue = findMangled(r.entryNames, "get_value");
                 r.listCheckIsMutable = findMangled(r.listNames, "checkIsMutable");
                 r.mapCheckIsMutable = findMangled(r.mapNames, "checkIsMutable");
                 r.modern = true;
@@ -532,6 +541,20 @@ jsi::Array rdmaMakeEntries(jsi::Runtime& rt, const jsi::Object& map, const jsi::
     ensureHelpers(rt, r);
     jsi::Value out = r.makeEntries->call(rt, jsi::Value(rt, map), jsi::Value(rt, flat));
     return out.getObject(rt).getArray(rt);
+}
+
+bool rdmaEntryParts(jsi::Runtime& rt, const jsi::Value& x, jsi::Value& key, jsi::Value& value) {
+    if (!x.isObject()) return false;
+    Registry& r = registry(rt);
+    discover(rt, r);
+    jsi::Object entry = x.getObject(rt);
+    auto keyGetter = entry.getProperty(rt, r.entryKey.empty() ? "$keyOf" : r.entryKey.c_str());
+    auto valueGetter = entry.getProperty(rt, r.entryValue.empty() ? "$valueOf" : r.entryValue.c_str());
+    if (!keyGetter.isObject() || !keyGetter.getObject(rt).isFunction(rt) ||
+        !valueGetter.isObject() || !valueGetter.getObject(rt).isFunction(rt)) return false;
+    key = keyGetter.getObject(rt).getFunction(rt).callWithThis(rt, entry);
+    value = valueGetter.getObject(rt).getFunction(rt).callWithThis(rt, entry);
+    return true;
 }
 
 bool rdmaInheritedEquals(jsi::Runtime& rt, RdmaProtoKind kind, const jsi::Object& self, const jsi::Value& other) {

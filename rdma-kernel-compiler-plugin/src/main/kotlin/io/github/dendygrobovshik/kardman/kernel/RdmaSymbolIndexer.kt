@@ -18,15 +18,21 @@ package io.github.dendygrobovshik.kardman.kernel
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaParameterSignature
 import io.github.dendygrobovshik.kardman.types.RdmaPolyfill
+import io.github.dendygrobovshik.kardman.types.RdmaPolyfillCallable
 import io.github.dendygrobovshik.kardman.types.RdmaSourceRange
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 import io.github.dendygrobovshik.kardman.types.RdmaUse
 import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.PsiIrFileEntry
+import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrConstructor
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithName
+import org.jetbrains.kotlin.ir.declarations.IrExternalPackageFragment
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
@@ -35,24 +41,26 @@ import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrClassReference
+import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
+import org.jetbrains.kotlin.ir.expressions.IrFunctionReference
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
 import org.jetbrains.kotlin.ir.expressions.IrSetField
-import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
-import org.jetbrains.kotlin.ir.declarations.IrConstructor
-import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithName
-import org.jetbrains.kotlin.ir.declarations.IrExternalPackageFragment
-import org.jetbrains.kotlin.ir.types.classOrNull
-import org.jetbrains.kotlin.ir.util.getPackageFragment
-import org.jetbrains.kotlin.ir.util.parentClassOrNull
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.IrTypeProjection
 import org.jetbrains.kotlin.ir.types.classFqName
+import org.jetbrains.kotlin.ir.types.classOrNull
+import org.jetbrains.kotlin.ir.types.isNullable
 import org.jetbrains.kotlin.ir.types.typeOrNull
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
+import org.jetbrains.kotlin.ir.util.getAnnotation
+import org.jetbrains.kotlin.ir.util.getPackageFragment
 import org.jetbrains.kotlin.ir.util.hasAnnotation
+import org.jetbrains.kotlin.ir.util.parentClassOrNull
 import org.jetbrains.kotlin.ir.util.primaryConstructor
+import org.jetbrains.kotlin.ir.util.render
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.name.FqName
@@ -63,6 +71,7 @@ data class RdmaIndexResult(
     val declarations: List<RdmaDeclaration>,
     val uses: List<RdmaUse>,
     val polyfills: List<RdmaPolyfill> = emptyList(),
+    val bridgeFunctions: List<RdmaPolyfillCallable> = emptyList(),
 )
 
 /**
@@ -110,7 +119,7 @@ object RdmaSymbolIndexer {
         "java.util.Collection", "java.util.List", "java.util.Map", "java.util.Set", "java.util.Iterator",
         "java.util.concurrent.CancellationException", "java.nio.charset.CharacterCodingException",
     )
-    private val POLYFILL_TARGET_REGEX = Regex("@Polyfill\\s*\\(\\s*`?for`?\\s*=\\s*\"([^\"]+)\"")
+    private val POLYFILL_ANNOTATION = FqName("io.github.dendygrobovshik.kardman.Polyfill")
 
     fun index(moduleFragment: IrModuleFragment): RdmaIndexResult {
         val declarations = mutableListOf<RdmaDeclaration>()
@@ -127,17 +136,18 @@ object RdmaSymbolIndexer {
         }
 
         val uses = mutableListOf<RdmaUse>()
+        val bridgeFunctions = linkedMapOf<String, RdmaPolyfillCallable>()
         for (file in moduleFragment.files) {
             for (decl in file.declarations) {
-                val from = irToNode[decl] ?: continue
-                collectUses(from, decl, irToNode, uses)
+                if (decl is IrSimpleFunction) recordBridgeFunction(decl, bridgeFunctions)
+                collectUses(irToNode[decl], decl, irToNode, uses, bridgeFunctions)
             }
         }
 
         // A symbol with a manual polyfill is emulatable whatever it calls (compatibility.md §6.3).
         val polyfilled = polyfills.map { it.target }.toSet()
         val resolved = declarations.map { if (it.fqn in polyfilled && !it.emulatable) it.copy(emulatable = true) else it }
-        return RdmaIndexResult(resolved, uses, polyfills)
+        return RdmaIndexResult(resolved, uses, polyfills, bridgeFunctions.values.toList())
     }
 
     private fun readSource(file: IrFile): String? {
@@ -150,14 +160,6 @@ object RdmaSymbolIndexer {
         } catch (e: Exception) {
             null
         }
-    }
-
-    /** Returns the `for = "…"` target of a `@Polyfill` annotation, or null if not annotated. */
-    private fun readPolyfillTarget(text: String, start: Int, end: Int): String? {
-        // The @Polyfill annotation sits immediately before the function declaration, so look
-        // backwards from the declaration start to cover it.
-        val head = text.substring(maxOf(0, start - 256), minOf(text.length, end))
-        return POLYFILL_TARGET_REGEX.find(head)?.groupValues?.get(1)
     }
 
     /** Regular (non-synthetic) value parameters of a callable, in declaration order. */
@@ -209,6 +211,22 @@ object RdmaSymbolIndexer {
         val d = p.defaultValue ?: return null
         if (sourceText == null || d.startOffset < 0 || d.endOffset < d.startOffset || d.endOffset > sourceText.length) return null
         return sourceText.substring(d.startOffset, d.endOffset).trim()
+    }
+
+    /** Result identity is a Kotlin type, including nested arguments, variance and nullability. */
+    private fun resultType(t: IrType): String {
+        val name = t.classFqName?.asString() ?: return t.render()
+        val arguments = (t as? IrSimpleType)?.arguments.orEmpty()
+        return buildString {
+            append(name)
+            if (arguments.isNotEmpty()) arguments.joinTo(this, prefix = "<", postfix = ">") { arg ->
+                if (arg is IrTypeProjection) {
+                    val variance = arg.variance.label
+                    (if (variance.isEmpty()) "" else "$variance ") + resultType(arg.type)
+                } else "*"
+            }
+            if (t.isNullable()) append('?')
+        }
     }
 
     /** A stable type descriptor for the signature classifier (primitives by FQN, lists/maps nested). */
@@ -350,7 +368,7 @@ object RdmaSymbolIndexer {
                 )
                 irToNode[decl] = fqn
                 for (member in decl.declarations) {
-                    indexMember(member, text, path, selfRdma, fqn, out, irToNode)
+                    indexMember(member, text, path, selfRdma, fqn, fqn, out, irToNode)
                 }
             }
 
@@ -362,7 +380,7 @@ object RdmaSymbolIndexer {
                 // A `@Polyfill` function is not public API: it is recorded for the materializer
                 // but excluded from the hashed declarations and the usage graph (§6.3).
                 if (!memberOfClass) {
-                    val target = readPolyfillTarget(text, start, end)
+                    val target = (decl.getAnnotation(POLYFILL_ANNOTATION)?.arguments?.firstOrNull() as? IrConst)?.value as? String
                     if (target != null) {
                         polyfills += RdmaPolyfill(target, fqn, RdmaSourceRange(path, start, end))
                         return
@@ -379,6 +397,7 @@ object RdmaSymbolIndexer {
                     nativeRefs = nativeRefs(decl),
                     deprecated = decl.hasAnnotation(DEPRECATED_ANNOTATION),
                     signature = functionSignatureOf(decl, text),
+                    returnType = if (isRdma) resultType(decl.returnType) else null,
                     hotfixBlocker = if (memberOfClass) null else hotfixBlockerOf(decl, isRdma),
                 )
                 irToNode[decl] = fqn
@@ -415,6 +434,7 @@ object RdmaSymbolIndexer {
         path: String,
         enclosingRdma: Boolean,
         containerFqn: String,
+        topLevelClass: String,
         out: MutableList<RdmaDeclaration>,
         irToNode: MutableMap<IrDeclaration, String>,
     ) {
@@ -424,7 +444,6 @@ object RdmaSymbolIndexer {
 
         when (decl) {
             is IrClass -> {
-                val selfRdma = enclosingRdma || decl.hasAnnotation(RDMA_ANNOTATION)
                 val end = decl.endOffset
                 if (end < start) return
                 val headerEnd = minOf(classHeaderEnd(text, start), end)
@@ -433,7 +452,9 @@ object RdmaSymbolIndexer {
                     fqn = fqn,
                     kind = RdmaSymbolKind.CLASS,
                     hash = RdmaContentHasher.sha256(text.substring(start, headerEnd)),
-                    isRdma = selfRdma,
+                    // Only top-level classes appear in the native manifest; this type belongs to its owner.
+                    isRdma = false,
+                    polyfillOwner = topLevelClass,
                     sourceRange = RdmaSourceRange(path, start, end),
                     deprecated = decl.hasAnnotation(DEPRECATED_ANNOTATION),
                     signature = signatureOf(constructorParameters(decl), text),
@@ -442,14 +463,15 @@ object RdmaSymbolIndexer {
                     isObject = decl.kind == ClassKind.OBJECT,
                     runtimeLocal = decl.hasAnnotation(RUNTIME_LOCAL_ANNOTATION),
                 )
-                irToNode[decl] = fqn
+                irToNode[decl] = topLevelClass
                 for (member in decl.declarations) {
-                    indexMember(member, text, path, selfRdma, fqn, out, irToNode)
+                    indexMember(member, text, path, enclosingRdma, fqn, topLevelClass, out, irToNode)
                 }
             }
 
             is IrSimpleFunction -> {
                 if (decl.isExternal) return
+                val exported = enclosingRdma && containerFqn == topLevelClass && decl.visibility == DescriptorVisibilities.PUBLIC
                 val end = decl.endOffset
                 if (end < start) return
                 val fqn = "${containerFqn}.${decl.name.asString()}"
@@ -458,13 +480,15 @@ object RdmaSymbolIndexer {
                     kind = RdmaSymbolKind.CLASS_METHOD,
                     hash = RdmaContentHasher.sha256(text.substring(start, end)),
                     isRdma = enclosingRdma,
+                    polyfillOwner = topLevelClass.takeIf { it != containerFqn },
                     sourceRange = RdmaSourceRange(path, start, end),
                     emulatable = emulatableOf(decl, nativeRefs(decl)),
                     nativeRefs = nativeRefs(decl),
                     deprecated = decl.hasAnnotation(DEPRECATED_ANNOTATION),
-                    signature = functionSignatureOf(decl, text),
+                    signature = if (exported) functionSignatureOf(decl, text) else null,
+                    returnType = if (exported) resultType(decl.returnType) else null,
                 )
-                irToNode[decl] = containerFqn
+                irToNode[decl] = topLevelClass
             }
 
             is IrProperty -> {
@@ -476,6 +500,7 @@ object RdmaSymbolIndexer {
                     kind = RdmaSymbolKind.CLASS_PROPERTY,
                     hash = RdmaContentHasher.sha256(text.substring(start, end)),
                     isRdma = enclosingRdma,
+                    polyfillOwner = topLevelClass.takeIf { it != containerFqn },
                     sourceRange = RdmaSourceRange(path, start, end),
                     isMutable = decl.isVar,
                     emulatable = nativeRefs(decl).isEmpty(),
@@ -484,18 +509,35 @@ object RdmaSymbolIndexer {
                     hasField = decl.backingField != null,
                     runtimeLocal = decl.hasAnnotation(RUNTIME_LOCAL_ANNOTATION),
                 )
-                irToNode[decl] = containerFqn
+                irToNode[decl] = topLevelClass
             }
 
             else -> {}
         }
     }
 
+    // The materializer emits standalone Kotlin stubs in the original package. Collect the
+    // signatures of dependencies as well: the source of a cross-module function is unavailable.
+    private fun recordBridgeFunction(fn: IrSimpleFunction, functions: MutableMap<String, RdmaPolyfillCallable>) {
+        if (!fn.hasAnnotation(RDMA_ANNOTATION) || fn.isSuspend || fn.hasAnnotation(COMPOSABLE_ANNOTATION)) return
+        val fqn = fn.fqNameWhenAvailable ?: return
+        if (fqn.parent() != fn.getPackageFragment().packageFqName || fqn.asString() in functions) return
+        val type = fn.returnType
+        val scalar = type.classFqName?.asString()
+        val result = when (scalar) {
+            "kotlin.Int", "kotlin.Double", "kotlin.Float", "kotlin.Boolean", "kotlin.String", "kotlin.Unit" ->
+                scalar + if (type.isNullable()) "?" else ""
+            else -> "dynamic"
+        }
+        functions[fqn.asString()] = RdmaPolyfillCallable(fqn.asString(), signatureOf(functionParameters(fn), null), result)
+    }
+
     private fun collectUses(
-        from: String,
+        from: String?,
         root: IrElement,
         irToNode: Map<IrDeclaration, String>,
         out: MutableList<RdmaUse>,
+        bridgeFunctions: MutableMap<String, RdmaPolyfillCallable>,
     ) {
         val seen = mutableSetOf<String>()
         val visitor = object : IrVisitorVoid() {
@@ -506,6 +548,13 @@ object RdmaSymbolIndexer {
             override fun visitCall(expression: IrCall) {
                 expression.acceptChildrenVoid(this)
                 record(expression.symbol.owner)
+                recordBridgeFunction(expression.symbol.owner, bridgeFunctions)
+            }
+
+            override fun visitFunctionReference(expression: IrFunctionReference) {
+                expression.acceptChildrenVoid(this)
+                record(expression.symbol.owner)
+                (expression.symbol.owner as? IrSimpleFunction)?.let { recordBridgeFunction(it, bridgeFunctions) }
             }
 
             override fun visitConstructorCall(expression: IrConstructorCall) {
@@ -540,7 +589,7 @@ object RdmaSymbolIndexer {
                 // A property is reached through its accessors; the index keys the property.
                 val decl = (target as? IrSimpleFunction)?.correspondingPropertySymbol?.owner ?: target
                 val node = irToNode[decl] ?: return
-                if (node != from && seen.add(node)) {
+                if (from != null && node != from && seen.add(node)) {
                     out += RdmaUse(from, node)
                 }
             }

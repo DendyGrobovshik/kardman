@@ -33,6 +33,7 @@
 #endif
 
 #include "RdmaRuntime.h"
+#include "RdmaComponents.h"
 #include "RdmaLog.h"
 #include "RdmaPlatform.h"
 
@@ -455,7 +456,9 @@ std::vector<std::shared_ptr<jsi::Function>> rdmaPopDueTimers() {
 void rdmaEvalAsset(const std::string& code) {
     g_evalPending.fetch_add(1, std::memory_order_relaxed);
     rdmaPostJsHigh([code] {
-        evalJavaScript(code);
+        rdmaBeginComponentUpdate();
+        rdmaBeginComponentBundle();
+        rdmaFinishComponentUpdate(evalJavaScript(code));
         g_evalPending.fetch_sub(1, std::memory_order_relaxed);
     });
 }
@@ -463,7 +466,9 @@ void rdmaEvalAsset(const std::string& code) {
 void rdmaEvalBuffer(std::shared_ptr<const facebook::jsi::Buffer> buffer, const std::string& sourceURL) {
     g_evalPending.fetch_add(1, std::memory_order_relaxed);
     rdmaPostJsHigh([buffer, sourceURL] {
-        evalJavaScript(buffer, sourceURL);
+        rdmaBeginComponentUpdate();
+        rdmaBeginComponentBundle();
+        rdmaFinishComponentUpdate(evalJavaScript(buffer, sourceURL));
         g_evalPending.fetch_sub(1, std::memory_order_relaxed);
     });
 }
@@ -482,8 +487,12 @@ void rdmaEvalFiles(const std::vector<std::string>& paths) {
     for (const auto& path : paths) {
         auto buffer = mmapFileBuffer(path);
         if (!buffer) {
-            LOGW("rdmaEvalFiles: cannot mmap %s", path.c_str());
-            continue;
+            RdmaExceptionInfo info;
+            info.originalExceptionType = "BundleLoadException";
+            info.message = "cannot mmap " + path;
+            LOGW("rdmaEvalFiles: %s", info.message.c_str());
+            rdmaSetEvalError(info);
+            return;
         }
         buffers.emplace_back(std::move(buffer), path);
     }
@@ -492,7 +501,16 @@ void rdmaEvalFiles(const std::vector<std::string>& paths) {
     // caller ever sees a half-applied update.
     g_evalPending.fetch_add(1, std::memory_order_relaxed);
     rdmaPostJsHigh([buffers] {
-        for (const auto& [buffer, url] : buffers) evalJavaScript(buffer, url);
+        rdmaBeginComponentUpdate();
+        bool ok = true;
+        for (const auto& [buffer, url] : buffers) {
+            rdmaBeginComponentBundle();
+            if (!evalJavaScript(buffer, url)) {
+                ok = false;
+                break;
+            }
+        }
+        rdmaFinishComponentUpdate(ok);
         g_evalPending.fetch_sub(1, std::memory_order_relaxed);
     });
 }

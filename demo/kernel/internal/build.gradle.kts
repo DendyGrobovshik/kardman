@@ -37,6 +37,7 @@ kotlin {
             dependencies {
                 implementation("io.github.dendygrobovshik.kardman:rdma-annotation:1.0")
                 implementation(libs.compose.runtime)
+                implementation(libs.kotlinx.serialization.json)
                 implementation(libs.compose.foundation)
                 implementation(libs.compose.material3)
                 implementation(libs.coil.compose)

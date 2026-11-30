@@ -19,6 +19,7 @@ import io.github.dendygrobovshik.kardman.types.ConstructorInfo
 import io.github.dendygrobovshik.kardman.types.MethodInfo
 import io.github.dendygrobovshik.kardman.types.ParameterInfo
 import io.github.dendygrobovshik.kardman.types.PropertyInfo
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaEnumInfo
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
@@ -29,11 +30,8 @@ import io.github.dendygrobovshik.kardman.types.RdmaTypeRef
 /**
  * Generates the plugin's typed view of the kernel (docs/design/runtime_rework.md §5.0):
  * Kotlin declarations in the kernel packages, with the kernel's names and types, whose
- * members are `inline` and whose bodies are exactly the call form v1 (`RDMA.createX(…)`,
- * `obj.getX()`, `obj.m(…)`, `RDMA.f(…)`, enum entries as name strings, lambdas as
- * `registerBlock` ids). Plugin source compiles against them unchanged and fully typed;
- * after inlining, the emitted JS is the call form the pre-rework rewrite produced, so a
- * new plugin keeps running on old hosts.
+ * members are `inline` and call the global object for their Kotlin package. Built-in
+ * runtime operations (blocks, continuations) live on the shared RDMA object.
  *
  * - an `@RDMA` class → a class whose only constructor is private and uncallable
  *   (`Nothing` parameter: instances are native proxies, and no factory signature can
@@ -43,7 +41,7 @@ import io.github.dendygrobovshik.kardman.types.RdmaTypeRef
  *   (`List<HttpMethod>`, `MutableState<HttpMethod>`, lambda parameters) while the
  *   kernel hands plain strings everywhere. An entry unknown to this plugin stays
  *   representable;
- * - a widget → a non-inline `@Composable` forwarding to `RDMA.compose<Name>`;
+ * - a widget → a non-inline `@Composable` forwarding to the package widget entry;
  * - `suspend` functions and methods → `suspend inline` over `registerContinuation`;
  * - `registerComponent` (0–3 component parameters) → forwarders to the runtime bridge's
  *   `rdmaRegisterComponent`; the JVM pass inserts the parameter descriptors.
@@ -84,14 +82,14 @@ class RdmaKernelStubGenerator(
             enums.mapTo(this) { it.packageName }
             if (registerComponentFqn.isNotBlank()) add(packageOf(registerComponentFqn))
         }
-        return packages.associate { pkg ->
-            STUB_FILE_PREFIX + pkg.replace('.', '_') + ".kt" to packageFile(
+        return packages.mapIndexed { index, pkg ->
+            STUB_FILE_PREFIX + index + ".kt" to packageFile(
                 pkg,
                 classes.filter { it.packageName == pkg },
                 functions.filter { packageOf(it.qualifiedName) == pkg },
                 enums.filter { it.packageName == pkg },
             )
-        }
+        }.toMap()
     }
 
     // ------------------------------------------------------------------ types
@@ -174,19 +172,19 @@ class RdmaKernelStubGenerator(
      * the name string) pass as they are; only lambdas become block ids.
      */
     private fun toAbi(expr: String, t: RdmaTypeRef, hasDefault: Boolean): String = when (val ty = t.type) {
-        is RdmaType.FunctionType -> "RdmaAbi.registerBlock($expr, \"$pid\")"
+        is RdmaType.FunctionType -> preserveAbsent(expr, t.nullable, hasDefault, "RdmaHostAbi.registerBlock($expr, \"$pid\")")
         is RdmaType.ListType -> if (ty.element.type is RdmaType.FunctionType) {
-            val register = ".map { RdmaAbi.registerBlock(it, \"$pid\") }"
-            when {
-                // An omitted defaulted list stays `undefined`: the kernel fills the default.
-                hasDefault -> "(if ($expr === js(\"undefined\")) js(\"undefined\") else $expr$register)"
-                t.nullable -> "$expr?$register"
-                else -> "$expr$register"
-            }
+            val mapped = "$expr.map { RdmaHostAbi.registerBlock(it, \"$pid\") }"
+            preserveAbsent(expr, t.nullable, hasDefault, mapped)
         } else {
             expr
         }
         else -> expr
+    }
+
+    private fun preserveAbsent(expr: String, nullable: Boolean, hasDefault: Boolean, converted: String): String {
+        val supplied = if (nullable) "(if ($expr == null) null else $converted)" else converted
+        return if (hasDefault) "(if ($expr === js(\"undefined\")) js(\"undefined\") else $supplied)" else supplied
     }
 
     /** Call-form result (dynamic) → typed plugin value: a re-typing, no conversion. */
@@ -212,10 +210,7 @@ class RdmaKernelStubGenerator(
     // ------------------------------------------------------------------- files
 
     private fun packageFile(pkg: String, classes: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo>): String {
-        val abi = sortedSetOf(
-            "registerBlock(fn: dynamic, pluginId: kotlin.String): dynamic",
-            "registerContinuation(onResult: dynamic, onError: dynamic): dynamic",
-        )
+        val abi = sortedSetOf<String>()
         val body = StringBuilder()
         for (e in enums) body.append(enumStub(e, abi))
         for (c in classes) body.append(classStub(c, abi))
@@ -246,15 +241,16 @@ fun <$tps> $fn(name: kotlin.String, rdmaParamDescs: kotlin.String, content: @and
             appendLine("// (docs/design/runtime_rework.md §5.0). Do not edit.")
             appendLine("@file:Suppress(\"NOTHING_TO_INLINE\", \"unused\", \"UNUSED_PARAMETER\", \"UNCHECKED_CAST\", \"FunctionName\", \"RedundantSuppression\")")
             appendLine()
-            appendLine("package $pkg")
+            if (pkg.isNotEmpty()) appendLine("package $pkg")
             appendLine()
+            appendLine("import $pluginPackage.RDMA as RdmaHostAbi")
             appendLine("import kotlin.coroutines.resume")
             appendLine("import kotlin.coroutines.resumeWithException")
             appendLine("import kotlinx.coroutines.suspendCancellableCoroutine")
             appendLine()
-            appendLine("/** The `RDMA` bridge object as seen by this package's stubs. */")
+            appendLine("/** Kernel exports in this Kotlin package. */")
             appendLine("@PublishedApi")
-            appendLine("@JsName(\"RDMA\")")
+            appendLine("@JsName(\"${RdmaBridgeNames.packageObject(pkg)}\")")
             appendLine("internal external object RdmaAbi {")
             for (sig in abi) appendLine("    fun $sig")
             appendLine("}")
@@ -271,11 +267,11 @@ fun <$tps> $fn(name: kotlin.String, rdmaParamDescs: kotlin.String, content: @and
         // Cancellable: cancelling the plugin coroutine cancels the kernel call (hosts without
         // `cancelContinuation` let it finish; its late result is ignored).
         return """suspendCancellableCoroutine { rdmaCont ->
-$indent    val rdmaId = RdmaAbi.registerContinuation(
+$indent    val rdmaId = RdmaHostAbi.registerContinuation(
 $indent        { rdmaValue: dynamic -> rdmaCont.resume($resumeValue) },
 $indent        { rdmaError: dynamic -> rdmaCont.resumeWithException(rdmaError.unsafeCast<kotlin.Throwable>()) },
 $indent    )
-$indent    rdmaCont.invokeOnCancellation { RdmaAbi.asDynamic().cancelContinuation?.call(null, rdmaId) }
+$indent    rdmaCont.invokeOnCancellation { RdmaHostAbi.asDynamic().cancelContinuation?.call(null, rdmaId) }
 $indent    $call
 $indent}"""
     }
@@ -285,7 +281,7 @@ $indent}"""
         val ret = f.returnType
         return when {
             f.composable -> {
-                val js = "compose" + f.name
+                val js = RdmaBridgeNames.widget(f.name)
                 abi += abiSig(js, params.size)
                 """
 @androidx.compose.runtime.Composable
@@ -295,7 +291,7 @@ fun ${f.name}(${decls(params, inlineFn = false)}) {
 """
             }
             f.suspend -> {
-                val js = "_${f.name}Async"
+                val js = RdmaBridgeNames.async(f.name)
                 abi += abiSig(js, params.size + 1)
                 val call = "RdmaAbi.$js(rdmaId" + (if (params.isEmpty()) "" else ", ${args(params)}") + ")"
                 """
@@ -303,8 +299,9 @@ suspend inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} = ${
 """
             }
             else -> {
-                abi += abiSig(f.name, params.size)
-                val call = "RdmaAbi.${f.name}(${args(params)})"
+                val js = RdmaBridgeNames.function(f.name)
+                abi += abiSig(js, params.size)
+                val call = "RdmaAbi.$js(${args(params)})"
                 // The collection classifiers must be installed before a value crosses;
                 // a plain function may run before `registerComponent` (e.g. from `main`).
                 val install = "$pluginPackage.rdmaListKindInstalled"
@@ -333,13 +330,12 @@ inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} {
         for (p in c.properties) {
             if ("p:" + p.name in inherited) continue
             val t = ref(p)
-            val cap = p.name.replaceFirstChar { it.uppercase() }
             members.append("    ${if (p.isMutable) "var" else "val"} ${p.name}: ${kt(t)}\n")
-            members.append("        inline get() = ${fromAbi("asDynamic().get$cap()", t)}\n")
+            members.append("        inline get() = ${fromAbi("asDynamic().${RdmaBridgeNames.getter(p.name)}()", t)}\n")
             if (p.isMutable) {
                 // A lambda value is handed to `registerBlock`, so it cannot be an inline parameter.
                 val param = if (t.type is RdmaType.FunctionType && !t.nullable) "noinline value" else "value"
-                members.append("        inline set($param) {\n            asDynamic().set$cap(${toAbi("value", t, false)})\n        }\n")
+                members.append("        inline set($param) {\n            asDynamic().${RdmaBridgeNames.setter(p.name)}(${toAbi("value", t, false)})\n        }\n")
             }
         }
         for (m in c.methods) {
@@ -349,12 +345,12 @@ inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} {
             val params = m.parameters.map { P(it.name, ref(it), it.hasDefault) }
             val ret = returnRef(m)
             if (m.isSuspend) {
-                val js = "_${c.className}_${m.name}Async"
+                val js = RdmaBridgeNames.asyncMethod(c.className, m.name)
                 abi += abiSig(js, params.size + 2)
                 val call = "RdmaAbi.$js(rdmaId, this" + (if (params.isEmpty()) "" else ", ${args(params)}") + ")"
                 members.append("    suspend inline fun ${m.name}(${decls(params, true)}): ${kt(ret)} = ${suspendBody(call, ret, "    ")}\n")
             } else {
-                val call = "asDynamic().${m.name}(${args(params)})"
+                val call = "asDynamic().${RdmaBridgeNames.function(m.name)}(${args(params)})"
                 if (ret.type is RdmaType.UnitType) {
                     members.append("    inline fun ${m.name}(${decls(params, true)}) {\n        $call\n    }\n")
                 } else {
@@ -364,7 +360,7 @@ inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} {
         }
         val statics = StringBuilder()
         for (s in c.statics) {
-            val js = c.className.replaceFirstChar { it.lowercase() } + s.name.replaceFirstChar { it.uppercase() }
+            val js = RdmaBridgeNames.staticMember(c.className, s.name)
             abi += abiSig(js, 0)
             val t = ref(s.type, s.nullable)
             statics.append("        val ${s.name}: ${kt(t)}\n            inline get() = ${fromAbi("RdmaAbi.$js()", t)}\n")
@@ -392,7 +388,7 @@ $factory"""
     }
 
     private fun constructorStub(c: RdmaClassInfo, ctor: ConstructorInfo, abi: MutableSet<String>): String {
-        val js = "create${c.className}"
+        val js = RdmaBridgeNames.factory(c.className)
         val params = ctor.parameters.map { P(it.name, ref(it), it.hasDefault) }
         abi += abiSig(js, params.size)
         return """
@@ -402,9 +398,10 @@ inline fun ${c.className}(${decls(params, true)}): ${c.className} =
     }
 
     private fun enumStub(e: RdmaEnumInfo, abi: MutableSet<String>): String {
-        val lower = e.enumName.replaceFirstChar { it.lowercase() }
-        abi += abiSig("${lower}Ordinal", 1)
-        abi += abiSig("${lower}ValueOf", 1)
+        val ordinal = RdmaBridgeNames.enumOrdinal(e.enumName)
+        val valueOf = RdmaBridgeNames.enumValueOf(e.enumName)
+        abi += abiSig(ordinal, 1)
+        abi += abiSig(valueOf, 1)
         val entries = e.entries.joinToString("\n") {
             "        inline val $it: ${e.enumName} get() = \"$it\".unsafeCast<${e.enumName}>()"
         }
@@ -415,13 +412,13 @@ inline fun ${c.className}(${decls(params, true)}): ${c.className} =
  */
 class ${e.enumName} private constructor(rdmaNoInstances: kotlin.Nothing) {
     inline val name: kotlin.String get() = this.unsafeCast<kotlin.String>()
-    inline val ordinal: kotlin.Int get() = RdmaAbi.${lower}Ordinal(this).unsafeCast<kotlin.Int>()
+    inline val ordinal: kotlin.Int get() = RdmaAbi.$ordinal(this).unsafeCast<kotlin.Int>()
 
     companion object {
 $entries
 
         inline fun valueOf(name: kotlin.String): ${e.enumName} =
-            RdmaAbi.${lower}ValueOf(name).unsafeCast<${e.enumName}>()
+            RdmaAbi.$valueOf(name).unsafeCast<${e.enumName}>()
     }
 }
 """

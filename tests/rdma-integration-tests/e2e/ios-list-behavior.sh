@@ -113,6 +113,7 @@ step_2_run_and_assert() {
     wait_marker "$log" "COLL_LIST: loop=6 filter=\[2\] sorted=\[1, 2, 3\] first=3 contains=true isList=true"
     wait_marker "$log" "COLL_MAP: keys=a,b entries=a=1,b=2 forEach=2 getOrElse=none"
     wait_marker "$log" "COLL_NESTED: flat=10 max=2"
+    wait_marker "$log" "COLL_VIEW: paired=true equal=true hash=true contains=true selected=true removeEntry=true"
     # A kernel subclass where its kernel superclass is expected (supertypes in the stubs).
     wait_marker "$log" "SHAPE: square:9.0 name=square side=3"
     # Plugin callbacks passed to a kernel constructor and method (lambda member params).

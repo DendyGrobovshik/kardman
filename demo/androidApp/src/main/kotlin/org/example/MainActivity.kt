@@ -22,6 +22,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import com.example.kernel.UserBridge
 import com.example.kernel.internal.services.installStore
+import com.example.kernel.internal.services.syncKernelFromStore
 import io.github.dendygrobovshik.kardman.runtime.RdmaBridge
 import org.example.ui.DemoShell
 import org.json.JSONObject
@@ -33,20 +34,27 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        UserBridge.nativeInstall()
-        RdmaBridge.nativeInit(assets)
+        if (!runtimeInitialized) {
+            UserBridge.nativeInstall()
+            RdmaBridge.nativeInit(applicationContext.assets)
 
-        for (module in readModuleManifest()) {
-            RdmaBridge.nativeEvalAsset("kotlin/$module.hbc")
+            for (module in readModuleManifest()) {
+                RdmaBridge.nativeEvalAsset("kotlin/$module.hbc")
+            }
+
+            loadDevPolyfills()
+            installStore(STORE_URL, File(cacheDir, "rdma").absolutePath, RdmaHost.VERSION, RdmaHost.GENERATION, RdmaHost.MODULES)
+            runtimeInitialized = true
         }
-
-        loadDevPolyfills()
-
-        installStore(STORE_URL, File(cacheDir, "rdma").absolutePath, RdmaHost.VERSION)
 
         setContent {
             DemoShell()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        syncKernelFromStore()
     }
 
     /**
@@ -71,6 +79,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        var runtimeInitialized = false
+
         // Emulator loopback to the host's localhost.
         const val STORE_URL = "http://10.0.2.2:8080"
     }

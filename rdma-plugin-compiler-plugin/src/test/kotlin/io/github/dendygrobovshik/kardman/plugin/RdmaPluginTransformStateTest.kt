@@ -28,14 +28,25 @@ class RdmaPluginTransformStateTest {
         val src = File(outDir, "Probe.kt")
         val path = src.absolutePath
         try {
+            RdmaPluginTransformState.reset()
             RdmaPluginTransformState.outputDir = outDir.absolutePath
             RdmaPluginTransformState.registerText(path, text)
             actions(path)
             RdmaPluginTransformState.flush()
-            return File(outDir, "Probe_rdma.kt").readText()
+            return File(outDir, "0_Probe_rdma.kt").readText()
         } finally {
+            RdmaPluginTransformState.reset()
             RdmaPluginTransformState.outputDir = ""
         }
+    }
+
+    @Test
+    fun `subclass dispatch uses the parent package resolved at compile time`() {
+        val out = rewrite("Cyborg()") { path ->
+            RdmaPluginTransformState.registerSubclass("p.Cyborg", RdmaSubclass("catalog.Person", emptyList()))
+            RdmaPluginTransformState.recordConstructorCall(path, 0, 8, "p.Cyborg", emptyList())
+        }
+        assertContains(out, "RDMA.createWithOverrides('catalog.Person', [], {  })")
     }
 
     @Test

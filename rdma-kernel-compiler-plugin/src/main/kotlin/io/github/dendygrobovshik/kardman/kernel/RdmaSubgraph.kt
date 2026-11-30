@@ -65,7 +65,7 @@ object RdmaSubgraph {
         return PolyfillResult(entries, nodes)
     }
 
-    fun nodeOf(decl: RdmaDeclaration): String = when (decl.kind) {
+    fun nodeOf(decl: RdmaDeclaration): String = decl.polyfillOwner ?: when (decl.kind) {
         RdmaSymbolKind.CLASS_METHOD, RdmaSymbolKind.CLASS_PROPERTY -> decl.fqn.substringBeforeLast('.')
         else -> decl.fqn
     }

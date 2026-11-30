@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaParameterInfo
@@ -42,16 +43,17 @@ class CppGenerator(
     private val nsClose: String = if (moduleId.isEmpty()) "" else "} // namespace $moduleId\n"
 
     fun generate(classInfos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo> = emptyList(), enums: List<RdmaEnumInfo> = emptyList()) {
+        val ids = JniEntryIds(classInfos, functions)
         val plainFunctions = functions.filter { !it.composable }
         // A module with only widgets (or nothing) still gets its bridge: the app aggregates every module.
         enumFqns = enums.map { it.qualifiedName }.toSet()
         generateJniCacheHeader(classInfos, plainFunctions, enums)
-        generateJniCacheCpp(classInfos, plainFunctions, enums)
+        generateJniCacheCpp(classInfos, plainFunctions, enums, ids)
         for (info in classInfos) {
-            generateProxyHeader(info)
-            generateProxyCpp(info, classInfos)
+            generateProxyHeader(info, ids.proxyFile(info, fileSuffix))
+            generateProxyCpp(info, classInfos, ids)
         }
-        generateBridge(classInfos, plainFunctions, enums)
+        generateBridge(classInfos, plainFunctions, enums, ids)
     }
 
     private var enumFqns: Set<String> = emptySet()
@@ -118,14 +120,14 @@ class CppGenerator(
     private fun JniTypeMapper.JniType.jsExtract(idx: Int, rtName: String): String =
         fromJsi.replace("%d", idx.toString()).replace("%r", rtName)
 
-    /** FQN of the generated suspend-wrapper facade (`<pkg>.RdmaSuspendBridgeKt`), or null if none. */
+    /** JVM facade holding this module's generated suspend wrappers. */
     private fun suspendFacade(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>): String? {
         val pkg = kernelPackage.ifEmpty {
             infos.firstOrNull()?.packageName
                 ?: functions.firstOrNull { it.suspend }?.facadeClass?.substringBeforeLast('.')
                 ?: functions.firstOrNull()?.facadeClass?.substringBeforeLast('.')
         }
-        return pkg?.let { "$it.RdmaSuspendBridgeKt" }
+        return pkg?.let { "${jniWrapperPackage(it, moduleId)}.RdmaSuspendBridge${fileSuffix}Kt" }
     }
 
     private fun generateJniCacheHeader(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo>) {
@@ -147,7 +149,7 @@ struct RdmaJniCache {
 """)
         for (info in infos) {
             out.write("""
-    struct ${info.className}Cache {
+    struct ${info.jniId}Cache {
         jclass clazz = nullptr;
         jmethodID constructor = nullptr;
 """)
@@ -168,42 +170,42 @@ struct RdmaJniCache {
                 out.write("        jmethodID static_get_${static.name} = nullptr;\n")
             }
             out.write("    };\n")
-            out.write("    ${info.className}Cache ${info.className.lowercase()}_cache;\n")
+            out.write("    ${info.jniId}Cache ${info.jniId}_cache;\n")
         }
         for (fn in functions) {
             if (fn.suspend) continue
-            out.write("    jclass fn_${fn.name}_clazz = nullptr;\n")
-            out.write("    jmethodID fn_${fn.name}_method = nullptr;\n")
+            out.write("    jclass fn_${fn.jniId}_clazz = nullptr;\n")
+            out.write("    jmethodID fn_${fn.jniId}_method = nullptr;\n")
         }
         val hasDefaulted = functions.any { !it.suspend && it.parameters.any { p -> p.hasDefault } } ||
             infos.any { c -> c.constructors.any { it.parameters.any { p -> p.hasDefault } } || c.methods.any { m -> !m.isSuspend && m.parameters.any { p -> p.hasDefault } } }
         if (hasDefaulted) {
             out.write("    jclass wrappersClazz = nullptr;\n")
             for (fn in functions.filter { !it.suspend && it.parameters.any { p -> p.hasDefault } }) {
-                out.write("    jmethodID fn_${fn.name}_rdma = nullptr;\n")
+                out.write("    jmethodID fn_${fn.jniId}_rdma = nullptr;\n")
             }
             for (info in infos) {
                 if (info.constructors.any { it.parameters.any { p -> p.hasDefault } }) {
-                    out.write("    jmethodID ctor_${info.className}_rdma = nullptr;\n")
+                    out.write("    jmethodID ctor_${info.jniId}_rdma = nullptr;\n")
                 }
                 for (method in info.methods.filter { !it.isSuspend && it.parameters.any { p -> p.hasDefault } }) {
-                    out.write("    jmethodID method_${info.className}_${method.name}_rdma = nullptr;\n")
+                    out.write("    jmethodID method_${info.jniId}_${method.name}_rdma = nullptr;\n")
                 }
             }
         }
         for (e in enums) {
-            out.write("    jclass enum_${e.enumName}_clazz = nullptr;\n")
-            out.write("    jmethodID enum_${e.enumName}_valueOf = nullptr;\n")
+            out.write("    jclass enum_${e.jniId}_clazz = nullptr;\n")
+            out.write("    jmethodID enum_${e.jniId}_valueOf = nullptr;\n")
         }
         val suspendFns = functions.filter { it.suspend }
         val suspendMethods = infos.flatMap { cls -> cls.methods.filter { it.isSuspend }.map { cls to it } }
         if (suspendFns.isNotEmpty() || suspendMethods.isNotEmpty()) {
             out.write("    jclass suspendClazz = nullptr;\n")
             for (fn in suspendFns) {
-                out.write("    jmethodID suspend_fn_${fn.name}Async = nullptr;\n")
+                out.write("    jmethodID suspend_fn_${fn.jniId}Async = nullptr;\n")
             }
             for ((cls, m) in suspendMethods) {
-                out.write("    jmethodID suspend_${cls.className}_${m.name}Async = nullptr;\n")
+                out.write("    jmethodID suspend_${cls.jniId}_${m.name}Async = nullptr;\n")
             }
         }
         out.write("};\n\nextern RdmaJniCache g_rdmaCache;\n\nvoid initJniCache(JNIEnv* env);\n")
@@ -211,7 +213,7 @@ struct RdmaJniCache {
         out.close()
     }
 
-    private fun generateJniCacheCpp(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo>) {
+    private fun generateJniCacheCpp(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo>, ids: JniEntryIds) {
         val out = output("RdmaJniCache$fileSuffix.cpp", "RdmaJniCache$fileSuffix.cpp").bufferedWriter()
         out.write("""#include "RdmaJniCache$fileSuffix.h"
 
@@ -238,8 +240,8 @@ void initJniCache(JNIEnv* env) {
     {
         jclass localEnumCls = env->FindClass("$jniEnumName");
         if (localEnumCls) {
-            g_rdmaCache.enum_${e.enumName}_clazz = (jclass)env->NewGlobalRef(localEnumCls);
-            g_rdmaCache.enum_${e.enumName}_valueOf = env->GetStaticMethodID(g_rdmaCache.enum_${e.enumName}_clazz, "valueOf", "$valueOfSig");
+            g_rdmaCache.enum_${e.jniId}_clazz = (jclass)env->NewGlobalRef(localEnumCls);
+            g_rdmaCache.enum_${e.jniId}_valueOf = env->GetStaticMethodID(g_rdmaCache.enum_${e.jniId}_clazz, "valueOf", "$valueOfSig");
             env->DeleteLocalRef(localEnumCls);
         }
     }
@@ -247,7 +249,7 @@ void initJniCache(JNIEnv* env) {
         }
         for (info in infos) {
             val jniClassName = info.qualifiedName.replace('.', '/')
-            val cacheVar = "${info.className.lowercase()}_cache"
+            val cacheVar = "${info.jniId}_cache"
             out.write("""
     {
         jclass localCls = env->FindClass("$jniClassName");
@@ -301,9 +303,9 @@ void initJniCache(JNIEnv* env) {
             out.write("""
     {
         jclass localCls = env->FindClass("$facade");
-        g_rdmaCache.fn_${fn.name}_clazz = (jclass)env->NewGlobalRef(localCls);
+        g_rdmaCache.fn_${fn.jniId}_clazz = (jclass)env->NewGlobalRef(localCls);
         env->DeleteLocalRef(localCls);
-        g_rdmaCache.fn_${fn.name}_method = env->GetStaticMethodID(g_rdmaCache.fn_${fn.name}_clazz, "${fn.name}", "($paramSig)$retSig");
+        g_rdmaCache.fn_${fn.jniId}_method = env->GetStaticMethodID(g_rdmaCache.fn_${fn.jniId}_clazz, "${fn.name}", "($paramSig)$retSig");
     }
 """)
         }
@@ -313,7 +315,7 @@ void initJniCache(JNIEnv* env) {
         val defaultedCtorInfos = infos.filter { it.constructors.any { c -> c.parameters.any { p -> p.hasDefault } } }
         val defaultedMethods = infos.flatMap { cls -> cls.methods.filter { !it.isSuspend && it.parameters.any { p -> p.hasDefault } }.map { cls to it } }
         if (defaultedFns.isNotEmpty() || defaultedCtorInfos.isNotEmpty() || defaultedMethods.isNotEmpty()) {
-            val wrappersFacade = "$kernelPackage.RdmaDefaultWrappersKt".replace('.', '/')
+            val wrappersFacade = "${jniWrapperPackage(kernelPackage, moduleId)}.RdmaDefaultWrappers${fileSuffix}Kt".replace('.', '/')
             out.write("""
     {
         jclass localWrappers = env->FindClass("$wrappersFacade");
@@ -324,19 +326,19 @@ void initJniCache(JNIEnv* env) {
             for (fn in defaultedFns) {
                 val paramSig = fn.parameters.joinToString("") { jniSignature(it.type) } + "I"
                 val retSig = jniReturnSignature(fn.returnType)
-                out.write("    g_rdmaCache.fn_${fn.name}_rdma = env->GetStaticMethodID(g_rdmaCache.wrappersClazz, \"${fn.name}_rdma_default\", \"($paramSig)$retSig\");\n")
+                out.write("    g_rdmaCache.fn_${fn.jniId}_rdma = env->GetStaticMethodID(g_rdmaCache.wrappersClazz, \"${ids.function(fn)}\", \"($paramSig)$retSig\");\n")
             }
             for (info in defaultedCtorInfos) {
                 val ctor = info.constructors.first { it.parameters.any { p -> p.hasDefault } }
                 val paramSig = ctor.parameters.joinToString("") { JniTypeMapper.jniSignature(it.type) } + "I"
                 val retSig = "L${info.qualifiedName.replace('.', '/')};"
-                out.write("    g_rdmaCache.ctor_${info.className}_rdma = env->GetStaticMethodID(g_rdmaCache.wrappersClazz, \"${info.className}_new_rdma_default\", \"($paramSig)$retSig\");\n")
+                out.write("    g_rdmaCache.ctor_${info.jniId}_rdma = env->GetStaticMethodID(g_rdmaCache.wrappersClazz, \"${ids.constructor(info)}\", \"($paramSig)$retSig\");\n")
             }
             for ((cls, m) in defaultedMethods) {
                 val receiverSig = "L${cls.qualifiedName.replace('.', '/')};"
                 val paramSig = receiverSig + m.parameters.joinToString("") { JniTypeMapper.jniSignature(it.type) } + "I"
                 val retSig = JniTypeMapper.jniSignature(m.returnType)
-                out.write("    g_rdmaCache.method_${cls.className}_${m.name}_rdma = env->GetStaticMethodID(g_rdmaCache.wrappersClazz, \"${cls.className}_${m.name}_rdma_default\", \"($paramSig)$retSig\");\n")
+                out.write("    g_rdmaCache.method_${cls.jniId}_${m.name}_rdma = env->GetStaticMethodID(g_rdmaCache.wrappersClazz, \"${ids.method(cls, m)}\", \"($paramSig)$retSig\");\n")
             }
         }
         if (suspendFns.isNotEmpty() || suspendMethods.isNotEmpty()) {
@@ -352,13 +354,13 @@ void initJniCache(JNIEnv* env) {
                 for (fn in suspendFns) {
                     val paramSig = fn.parameters.joinToString("") { jniSignature(it.type) }
                     val maskSig = if (fn.parameters.any { it.hasDefault }) "I" else ""
-                    out.write("    g_rdmaCache.suspend_fn_${fn.name}Async = env->GetStaticMethodID(g_rdmaCache.suspendClazz, \"_${fn.name}Async\", \"(J$paramSig$maskSig)V\");\n")
+                    out.write("    g_rdmaCache.suspend_fn_${fn.jniId}Async = env->GetStaticMethodID(g_rdmaCache.suspendClazz, \"${ids.function(fn)}\", \"(J$paramSig$maskSig)V\");\n")
                 }
                 for ((cls, m) in suspendMethods) {
                     val receiverSig = "L${cls.qualifiedName.replace('.', '/')};"
                     val paramSig = m.parameters.joinToString("") { JniTypeMapper.jniSignature(it.type) }
                     val maskSig = if (m.parameters.any { it.hasDefault }) "I" else ""
-                    out.write("    g_rdmaCache.suspend_${cls.className}_${m.name}Async = env->GetStaticMethodID(g_rdmaCache.suspendClazz, \"_${cls.className}_${m.name}Async\", \"(J$receiverSig$paramSig$maskSig)V\");\n")
+                    out.write("    g_rdmaCache.suspend_${cls.jniId}_${m.name}Async = env->GetStaticMethodID(g_rdmaCache.suspendClazz, \"${ids.method(cls, m)}\", \"(J$receiverSig$paramSig$maskSig)V\");\n")
                 }
             }
         }
@@ -367,8 +369,8 @@ void initJniCache(JNIEnv* env) {
         out.close()
     }
 
-    private fun generateProxyHeader(info: RdmaClassInfo) {
-        val out = output("${info.className}Proxy.h", "${info.className}Proxy.h").bufferedWriter()
+    private fun generateProxyHeader(info: RdmaClassInfo, file: String) {
+        val out = output("$file.h", "$file.h").bufferedWriter()
         out.write("""#pragma once
 #include <jsi/jsi.h>
 #include <jni.h>
@@ -380,16 +382,16 @@ void initJniCache(JNIEnv* env) {
 namespace facebook {
 namespace rdma {
 $nsOpen
-class ${info.className}NativeState : public RdmaObjectNativeState {
+class ${info.jniId}NativeState : public RdmaObjectNativeState {
 public:
-    ${info.className}NativeState(JavaVM* jvm, jobject globalRef);
-    ~${info.className}NativeState() override;
+    ${info.jniId}NativeState(JavaVM* jvm, jobject globalRef);
+    ~${info.jniId}NativeState() override;
     RdmaVtable* vtable_ = nullptr;
 };
 
-void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm);
-jsi::Object create${info.className}Instance(jsi::Runtime& rt, JavaVM* jvm, const jsi::Value* args, size_t count);
-jsi::Object create${info.className}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj);
+void register${info.jniId}Bridge(jsi::Runtime& rt, JavaVM* jvm);
+jsi::Object create${info.jniId}Instance(jsi::Runtime& rt, JavaVM* jvm, const jsi::Value* args, size_t count);
+jsi::Object create${info.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj);
 
 $nsClose} // namespace rdma
 } // namespace facebook
@@ -397,43 +399,45 @@ $nsClose} // namespace rdma
         out.close()
     }
 
-    private fun generateProxyCpp(info: RdmaClassInfo, allClasses: List<RdmaClassInfo>) {
-        val out = output("${info.className}Proxy.cpp", "${info.className}Proxy.cpp").bufferedWriter()
-        val cacheVar = "${info.className.lowercase()}_cache"
+    private fun generateProxyCpp(info: RdmaClassInfo, allClasses: List<RdmaClassInfo>, ids: JniEntryIds) {
+        val file = ids.proxyFile(info, fileSuffix)
+        val out = output("$file.cpp", "$file.cpp").bufferedWriter()
+        val cacheVar = "${info.jniId}_cache"
 
-        out.write("""#include "${info.className}Proxy.h"
+        out.write("""#include "$file.h"
 #include "RdmaJniCache$fileSuffix.h"
 #include "ListHandle.h"
 #include "MapHandle.h"
 #include "RdmaCompose.h"
+#include <RdmaHostArgs.h>
 """)
         // Include headers for @RDMA types used as parameters or return values
-        val referencedRdmaTypes = mutableSetOf<String>()
+        val referencedRdmaTypes = mutableSetOf<RdmaClassInfo>()
         for (ctor in info.constructors) {
             for (param in ctor.parameters) {
                 if (isRdmaClass(param.type, allClasses) && param.type != info.qualifiedName) {
-                    referencedRdmaTypes.add(rdmaClassByName(param.type, allClasses)!!.className)
+                    referencedRdmaTypes.add(rdmaClassByName(param.type, allClasses)!!)
                 }
             }
         }
         for (method in info.methods) {
             for (param in method.parameters) {
                 if (isRdmaClass(param.type, allClasses) && param.type != info.qualifiedName) {
-                    referencedRdmaTypes.add(rdmaClassByName(param.type, allClasses)!!.className)
+                    referencedRdmaTypes.add(rdmaClassByName(param.type, allClasses)!!)
                 }
             }
             if (isRdmaClass(method.returnType, allClasses) && method.returnType != info.qualifiedName) {
-                referencedRdmaTypes.add(rdmaClassByName(method.returnType, allClasses)!!.className)
+                referencedRdmaTypes.add(rdmaClassByName(method.returnType, allClasses)!!)
             }
         }
-        for (rdmaName in referencedRdmaTypes) {
-            out.write("#include \"${rdmaName}Proxy.h\"\n")
+        for (rdmaClass in referencedRdmaTypes) {
+            out.write("#include \"${ids.proxyFile(rdmaClass, fileSuffix)}.h\"\n")
         }
 
         out.write("""
 #include <android/log.h>
 
-#define LOG_TAG "Rdma${info.className}"
+#define LOG_TAG "Rdma${info.jniId}"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 namespace facebook {
@@ -443,22 +447,22 @@ $nsOpen""")
         for (method in info.methods) {
             if (isRdmaClass(method.returnType, allClasses)) {
                 val rdma = rdmaClassByName(method.returnType, allClasses)!!
-                out.write("jsi::Object create${rdma.className}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj);\n")
+                out.write("jsi::Object create${rdma.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj);\n")
             }
         }
 
         out.write("""
-${info.className}NativeState::${info.className}NativeState(JavaVM* jvm, jobject globalRef)
+${info.jniId}NativeState::${info.jniId}NativeState(JavaVM* jvm, jobject globalRef)
     : RdmaObjectNativeState(jvm, globalRef) {}
 
-${info.className}NativeState::~${info.className}NativeState() {
+${info.jniId}NativeState::~${info.jniId}NativeState() {
     delete vtable_;
 }
 """)
 
         for (prop in info.properties) {
             val retType = JniTypeMapper.forType(prop.type)
-            val getterName = "get${prop.name.replaceFirstChar { it.uppercase() }}"
+            val getterName = RdmaBridgeNames.getter(prop.name)
             val returnExpr = when {
                 prop.functionType != null -> {
                     val ft = prop.functionType!!.type as RdmaType.FunctionType
@@ -496,18 +500,18 @@ ${info.className}NativeState::~${info.className}NativeState() {
                 else -> "return jsi::Value::undefined();"
             }
             out.write("""
-static jsi::Value ${info.className}_${getterName}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value& thisVal) {
+static jsi::Value ${info.jniId}_${getterName}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value& thisVal) {
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
     if (!env) return jsi::Value::undefined();
     auto thisObj = thisVal.asObject(r);
-    auto state = std::static_pointer_cast<${info.className}NativeState>(thisObj.getNativeState(r));
+    auto state = std::static_pointer_cast<${info.jniId}NativeState>(thisObj.getNativeState(r));
     $returnExpr
 }
 """)
             if (prop.isMutable) {
-                val setterName = "set${prop.name.replaceFirstChar { it.uppercase() }}"
+                val setterName = RdmaBridgeNames.setter(prop.name)
                 val callExpr = when {
                     prop.functionType != null -> {
                         // A plugin lambda assigned to the property: the kernel holds it as an RdmaFunctionN.
@@ -534,19 +538,20 @@ static jsi::Value ${info.className}_${getterName}(jsi::Runtime& r, JavaVM* jvm, 
                     prop.type == "kotlin.Long" -> "env->CallVoidMethod(state->getObject(), g_rdmaCache.${cacheVar}.setter_${prop.name}, (jlong)rdmaCheckedJLong(r, args[0])); // guarded crossing"
                     prop.type == "kotlin.String" -> "auto jstr = ${if (prop.nullable) "rdmaJsToJString" else "rdmaJsToJStringNonNull"}(env, r, args[0]); env->CallVoidMethod(state->getObject(), g_rdmaCache.${cacheVar}.setter_${prop.name}, jstr); if (jstr) env->DeleteLocalRef(jstr);"
                     isEnumType(prop.type) -> {
-                        val enumName = prop.type.substringAfterLast('.')
+                        val enumName = jniId(prop.type)
                         "std::string cpp_val = args[0].isNull() ? \"\" : args[0].getString(r).utf8(r); jstring jstr = env->NewStringUTF(cpp_val.c_str()); jobject entry = env->CallStaticObjectMethod(g_rdmaCache.enum_${enumName}_clazz, g_rdmaCache.enum_${enumName}_valueOf, jstr); env->DeleteLocalRef(jstr); checkAndThrowJs(env, r); env->CallVoidMethod(state->getObject(), g_rdmaCache.${cacheVar}.setter_${prop.name}, entry);"
                     }
                     else -> ""
                 }
                 out.write("""
-static jsi::Value ${info.className}_${setterName}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+static jsi::Value ${info.jniId}_${setterName}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value& thisVal, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, 1);
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
     if (!env) return jsi::Value::undefined();
     auto thisObj = thisVal.asObject(r);
-    auto state = std::static_pointer_cast<${info.className}NativeState>(thisObj.getNativeState(r));
+    auto state = std::static_pointer_cast<${info.jniId}NativeState>(thisObj.getNativeState(r));
     $callExpr
     return jsi::Value::undefined();
 }
@@ -561,18 +566,19 @@ static jsi::Value ${info.className}_${setterName}(jsi::Runtime& r, JavaVM* jvm, 
             val hasDefaults = method.parameters.any { it.hasDefault }
 
             out.write("""
-static jsi::Value ${info.className}_${method.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+static jsi::Value ${info.jniId}_method_${RdmaBridgeNames.function(method.name)}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value& thisVal, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${method.parameters.indexOfLast { !it.hasDefault } + 1});
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
     if (!env) return jsi::Value::undefined();
     auto thisObj = thisVal.asObject(r);
-    auto state = std::static_pointer_cast<${info.className}NativeState>(thisObj.getNativeState(r));
+    auto state = std::static_pointer_cast<${info.jniId}NativeState>(thisObj.getNativeState(r));
 """)
             if (method.isOpen && method.vtableId >= 0) {
                 out.write("""    if (state->vtable_ && (size_t)${method.vtableId} < state->vtable_->entries.size() && state->vtable_->entries[${method.vtableId}]) {
         auto& irt = *(jsi::IRuntime*)&r;
-        return state->vtable_->entries[${method.vtableId}]->call(irt, args, count);
+        return state->vtable_->entries[${method.vtableId}]->call(irt, argv, count);
     }
 """)
             }
@@ -628,7 +634,7 @@ static jsi::Value ${info.className}_${method.name}(jsi::Runtime& r, JavaVM* jvm,
                 } else if (param.functionType != null) {
                     out.write(lambdaArg(param, idx, guarded))
                 } else if (isEnumType(param.type)) {
-                    val enumName = param.type.substringAfterLast('.')
+                    val enumName = jniId(param.type)
                     out.write("    jobject arg_${param.name} = nullptr;\n")
                     out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull()) {\n")
                     out.write("        std::string cpp_${param.name} = args[$idx].getString(r).utf8(r);\n")
@@ -690,7 +696,7 @@ static jsi::Value ${info.className}_${method.name}(jsi::Runtime& r, JavaVM* jvm,
                 val base = if (paramsStr.isNotEmpty()) "$paramsStr, " else ""
                 ", ${base}mask"
             } else if (paramsStr.isNotEmpty()) ", $paramsStr" else ""
-            val methodField = if (hasDefaults) "method_${info.className}_${method.name}_rdma" else "method_${method.name}"
+            val methodField = if (hasDefaults) "method_${info.jniId}_${method.name}_rdma" else "method_${method.name}"
 
             if (isVoid) {
                 val call = if (hasDefaults) {
@@ -763,7 +769,7 @@ static jsi::Value ${info.className}_${method.name}(jsi::Runtime& r, JavaVM* jvm,
                             if (rdma != null) {
                                 out.write("    jobject globalRet = env->NewGlobalRef(jret);\n")
                                 out.write("    env->DeleteLocalRef(jret);\n")
-                                out.write("    return create${rdma.className}Wrapper(r, jvm, globalRet);\n")
+                                out.write("    return create${rdma.jniId}Wrapper(r, jvm, globalRet);\n")
                             } else {
                                 out.write("    auto ret = wrapAny(r, jvm, jret);\n")
                                 out.write("    env->DeleteLocalRef(jret);\n")
@@ -777,12 +783,12 @@ static jsi::Value ${info.className}_${method.name}(jsi::Runtime& r, JavaVM* jvm,
         }
 
         out.write("""
-// The shared prototype of every ${info.className} proxy (docs/design/runtime_rework.md §3.7):
+// The shared prototype of every ${info.jniId} proxy (docs/design/runtime_rework.md §3.7):
 // built once at bridge install; a proxy is `Object.create(proto)` + its NativeState.
 // Intentionally leaked — it lives as long as the runtime.
-static jsi::Object* g_${info.className}Proto = nullptr;
+static jsi::Object* g_${info.jniId}Proto = nullptr;
 
-void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
+void register${info.jniId}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
     jsi::Object proto(rt);
 """)
         for (method in info.methods.filter { !it.isSuspend }) {
@@ -790,36 +796,36 @@ void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
             out.write("""
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "${method.name}"), $paramCount,
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.function(method.name)}"), $paramCount,
             [jvm](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) -> jsi::Value {
-                return ${info.className}_${method.name}(r, jvm, thisVal, args, count);
+                return ${info.jniId}_method_${RdmaBridgeNames.function(method.name)}(r, jvm, thisVal, args, count);
             }
         );
-        proto.setProperty(rt, "${method.name}", std::move(fn));
+        proto.setProperty(rt, "${RdmaBridgeNames.function(method.name)}", std::move(fn));
     }
 """)
         }
         for (prop in info.properties) {
-            val getterName = "get${prop.name.replaceFirstChar { it.uppercase() }}"
+            val getterName = RdmaBridgeNames.getter(prop.name)
             out.write("""
     {
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$getterName"), 0,
             [jvm](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) -> jsi::Value {
-                return ${info.className}_${getterName}(r, jvm, thisVal);
+                return ${info.jniId}_${getterName}(r, jvm, thisVal);
             }
         );
         proto.setProperty(rt, "$getterName", std::move(fn));
     }
 """)
             if (prop.isMutable) {
-                val setterName = "set${prop.name.replaceFirstChar { it.uppercase() }}"
+                val setterName = RdmaBridgeNames.setter(prop.name)
                 out.write("""
     {
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$setterName"), 1,
             [jvm](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) -> jsi::Value {
-                return ${info.className}_${setterName}(r, jvm, thisVal, args, count);
+                return ${info.jniId}_${setterName}(r, jvm, thisVal, args, count);
             }
         );
         proto.setProperty(rt, "$setterName", std::move(fn));
@@ -827,9 +833,10 @@ void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
 """)
             }
         }
-        out.write("    g_${info.className}Proto = new jsi::Object(std::move(proto));\n}\n\n")
+        out.write("    g_${info.jniId}Proto = new jsi::Object(std::move(proto));\n}\n\n")
 
-        out.write("""jsi::Object create${info.className}Instance(jsi::Runtime& rt, JavaVM* jvm, const jsi::Value* args, size_t count) {
+        out.write("""jsi::Object create${info.jniId}Instance(jsi::Runtime& rt, JavaVM* jvm, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(rt, argv, count, ${(info.constructors.firstOrNull()?.parameters?.indexOfLast { !it.hasDefault } ?: -1) + 1});
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
@@ -878,7 +885,7 @@ void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
                 } else if (param.functionType != null) {
                     out.write(lambdaArg(param, idx, guarded))
                 } else if (isEnumType(param.type)) {
-                    val enumName = param.type.substringAfterLast('.')
+                    val enumName = jniId(param.type)
                     out.write("    jobject arg_${param.name} = nullptr;\n")
                     out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull() && args[$idx].isString()) {\n")
                     out.write("        std::string cpp_${param.name} = args[$idx].getString(rt).utf8(rt);\n")
@@ -932,7 +939,7 @@ void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
             }
             if (hasDefaults) {
                 val callArgs = if (params.isEmpty()) "mask" else "$params, mask"
-                out.write("    jobject localObj = env->CallStaticObjectMethod(g_rdmaCache.wrappersClazz, g_rdmaCache.ctor_${info.className}_rdma, $callArgs);\n")
+                out.write("    jobject localObj = env->CallStaticObjectMethod(g_rdmaCache.wrappersClazz, g_rdmaCache.ctor_${info.jniId}_rdma, $callArgs);\n")
             } else {
                 out.write("    jobject localObj = env->NewObject(g_rdmaCache.${cacheVar}.clazz, g_rdmaCache.${cacheVar}.constructor${if (params.isNotEmpty()) ", $params" else ""});\n")
             }
@@ -944,12 +951,12 @@ void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
             out.write("    jobject globalObj = env->NewGlobalRef(localObj);\n")
             out.write("    env->DeleteLocalRef(localObj);\n\n")
         }
-        out.write("    return create${info.className}Wrapper(rt, jvm, globalObj);\n}\n\n")
+        out.write("    return create${info.jniId}Wrapper(rt, jvm, globalObj);\n}\n\n")
 
         // Wrapper: creates JSI object around existing jobject (for @RDMA return values)
-        out.write("""jsi::Object create${info.className}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj) {
-    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.className}Proto));
-    jsObj.setNativeState(rt, std::make_shared<${info.className}NativeState>(jvm, globalObj));
+        out.write("""jsi::Object create${info.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj) {
+    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.jniId}Proto));
+    jsObj.setNativeState(rt, std::make_shared<${info.jniId}NativeState>(jvm, globalObj));
     return jsObj;
 }
 
@@ -959,7 +966,7 @@ void register${info.className}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
         out.close()
     }
 
-    private fun generateBridge(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo> = emptyList()) {
+    private fun generateBridge(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo>, ids: JniEntryIds) {
         val out = output("RdmaBridge$fileSuffix.h", "RdmaBridge$fileSuffix.h").bufferedWriter()
         out.write("""#pragma once
 #include <jsi/jsi.h>
@@ -997,13 +1004,15 @@ $nsClose} // namespace rdma
         cpp.write("""#include "RdmaBridge$fileSuffix.h"
 #include "RdmaJniCache$fileSuffix.h"
 #include "RdmaVtable.h"
+#include "RdmaPackageObject.h"
 #include "ListHandle.h"
 #include "MapHandle.h"
 #include "RdmaCompose.h"
+#include <RdmaHostArgs.h>
 #include "RdmaWidgetBridge$fileSuffix.h"
 """)
         for (info in infos) {
-            cpp.write("#include \"${info.className}Proxy.h\"\n")
+            cpp.write("#include \"${ids.proxyFile(info, fileSuffix)}.h\"\n")
         }
         cpp.write("""
 #include <android/log.h>
@@ -1046,21 +1055,22 @@ void installUserBridge(jsi::Runtime& rt, JavaVM* jvm, jsi::Object& rdma) {
     LOGI("Initializing RDMA user bridge...");
 
 """)
+        cpp.write(packageLocals(infos.map { it.packageName } + functions.map { it.kotlinPackage } + enums.map { it.packageName }))
         for (info in infos) {
-            cpp.write("    register${info.className}Bridge(rt, jvm);\n")
+            cpp.write("    register${info.jniId}Bridge(rt, jvm);\n")
         }
         for (info in infos) {
-            val createFnName = "create${info.className}"
+            val createFnName = RdmaBridgeNames.factory(info.className)
             val paramCount = info.constructors.firstOrNull()?.parameters?.size ?: 0
             cpp.write("""
     {
         auto createFn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$createFnName"), $paramCount,
             [jvm](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) -> jsi::Value {
-                return create${info.className}Instance(r, jvm, args, count);
+                return create${info.jniId}Instance(r, jvm, args, count);
             }
         );
-        rdma.setProperty(rt, "$createFnName", std::move(createFn));
+        ${packageLocal(info.packageName)}.setProperty(rt, "$createFnName", std::move(createFn));
     }
 """)
         }
@@ -1081,17 +1091,20 @@ void installUserBridge(jsi::Runtime& rt, JavaVM* jvm, jsi::Object& rdma) {
             }
         }
         for (e in enums) {
-            val jsBase = e.enumName.replaceFirstChar { it.lowercase() }
-            for (suffix in listOf("Ordinal", "ValueOf")) {
+            val operations = listOf(
+                "ordinal" to RdmaBridgeNames.enumOrdinal(e.enumName),
+                "valueof" to RdmaBridgeNames.enumValueOf(e.enumName),
+            )
+            for ((suffix, jsName) in operations) {
                 cpp.write("""
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "$jsBase$suffix"), 1,
+            rt, jsi::PropNameID::forAscii(rt, "$jsName"), 1,
             [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_enum_${e.enumName}_${suffix.lowercase()}(r, jvm, args, count);
+                return rdma_enum_${e.jniId}_$suffix(r, jvm, args, count);
             }
         );
-        rdma.setProperty(rt, "$jsBase$suffix", std::move(fn));
+        ${packageLocal(e.packageName)}.setProperty(rt, "$jsName", std::move(fn));
     }
 """)
             }
@@ -1112,9 +1125,9 @@ jsi::Value createWithOverrides(jsi::Runtime& rt, JavaVM* jvm, const std::string&
         for (info in infos) {
             val openMethodCount = info.methods.count { it.isOpen }
             cpp.write("""
-    if (className == "${info.className}") {
+    if (className == "${info.qualifiedName}") {
         const jsi::Value* argsPtr = argsVec.empty() ? nullptr : argsVec.data();
-        auto jsObj = create${info.className}Instance(rt, jvm, argsPtr, argCount);
+        auto jsObj = create${info.jniId}Instance(rt, jvm, argsPtr, argCount);
         auto* vt = new RdmaVtable(&rt, ${openMethodCount});
         auto objNames = overrides.getPropertyNames(rt);
         for (size_t i = 0; i < objNames.size(rt); i++) {
@@ -1129,8 +1142,8 @@ jsi::Value createWithOverrides(jsi::Runtime& rt, JavaVM* jvm, const std::string&
         JNIEnv* env = nullptr;
         jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
-        auto state = std::static_pointer_cast<${info.className}NativeState>(jsObj.getNativeState(rt));
-        jfieldID vtableField = env->GetFieldID(g_rdmaCache.${info.className.lowercase()}_cache.clazz, "__vtable", "J");
+        auto state = std::static_pointer_cast<${info.jniId}NativeState>(jsObj.getNativeState(rt));
+        jfieldID vtableField = env->GetFieldID(g_rdmaCache.${info.jniId}_cache.clazz, "__vtable", "J");
         env->SetLongField(state->getObject(), vtableField, (jlong)vt);
         state->vtable_ = vt;
         return jsObj;
@@ -1152,9 +1165,9 @@ jsi::Value wrapUserObject(jsi::Runtime& rt, JavaVM* jvm, jobject obj) {
     jsi::Value result = jsi::Value::undefined();
 """)
         for (info in infos) {
-            val cv = "${info.className.lowercase()}_cache"
+            val cv = "${info.jniId}_cache"
             cpp.write("""    if (result.isUndefined() && g_rdmaCache.$cv.clazz && env->IsSameObject(objClass, g_rdmaCache.$cv.clazz)) {
-        result = create${info.className}Wrapper(rt, jvm, env->NewGlobalRef(obj));
+        result = create${info.jniId}Wrapper(rt, jvm, env->NewGlobalRef(obj));
     }
 """)
         }
@@ -1172,7 +1185,8 @@ $nsClose} // namespace rdma
         val sb = StringBuilder()
         val hasDefaults = fn.parameters.any { it.hasDefault }
         sb.append("""
-static jsi::Value rdma_fn_${fn.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value* args, size_t count) {
+static jsi::Value rdma_fn_${fn.jniId}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${fn.parameters.indexOfLast { !it.hasDefault } + 1});
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
@@ -1190,8 +1204,8 @@ static jsi::Value rdma_fn_${fn.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Va
         val marshaling = functionReturnMarshaling(fn, allClasses, callSuffix)
             .let {
                 if (hasDefaults) {
-                    it.replace("fn_${fn.name}_method", "fn_${fn.name}_rdma")
-                        .replace("fn_${fn.name}_clazz", "wrappersClazz")
+                    it.replace("fn_${fn.jniId}_method", "fn_${fn.jniId}_rdma")
+                        .replace("fn_${fn.jniId}_clazz", "wrappersClazz")
                 } else {
                     it
                 }
@@ -1204,17 +1218,17 @@ static jsi::Value rdma_fn_${fn.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Va
     private fun functionRegistration(fn: RdmaFunctionInfo): String = """
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "${fn.name}"), ${fn.parameters.size},
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.function(fn.name)}"), ${fn.parameters.size},
             [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_fn_${fn.name}(r, jvm, args, count);
+                return rdma_fn_${fn.jniId}(r, jvm, args, count);
             }
         );
-        rdma.setProperty(rt, "${fn.name}", std::move(fn));
+        ${packageLocal(fn.kotlinPackage)}.setProperty(rt, "${RdmaBridgeNames.function(fn.name)}", std::move(fn));
     }
 """
 
     private fun staticJsName(info: RdmaClassInfo, static: StaticInfo): String =
-        info.className.replaceFirstChar { it.lowercase() } + static.name.replaceFirstChar { it.uppercase() }
+        RdmaBridgeNames.staticMember(info.className, static.name)
 
     // ---------------------------------------------------------------- suspend
 
@@ -1223,7 +1237,8 @@ static jsi::Value rdma_fn_${fn.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Va
         val typeDesc = typeName(fn.returnType)
         val hasDefaults = fn.parameters.any { it.hasDefault }
         sb.append("""
-static jsi::Value rdma_suspend_${fn.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value* args, size_t count) {
+static jsi::Value rdma_suspend_fn_${fn.jniId}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${fn.parameters.indexOfLast { !it.hasDefault } + 2});
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
@@ -1240,7 +1255,7 @@ static jsi::Value rdma_suspend_${fn.name}(jsi::Runtime& r, JavaVM* jvm, const js
         if (argsStr.isNotEmpty()) parts.add(argsStr)
         if (hasDefaults) parts.add("mask")
         val callSuffix = if (parts.isEmpty()) "" else ", " + parts.joinToString(", ")
-        sb.append("    env->CallStaticVoidMethod(g_rdmaCache.suspendClazz, g_rdmaCache.suspend_fn_${fn.name}Async, completionId$callSuffix);\n")
+        sb.append("    env->CallStaticVoidMethod(g_rdmaCache.suspendClazz, g_rdmaCache.suspend_fn_${fn.jniId}Async, completionId$callSuffix);\n")
         sb.append("    checkAndThrowJs(env, r);\n")
         fn.parameters.filter { (it.type.type as? RdmaType.Primitive)?.fqn == "kotlin.String" }
             .forEach { sb.append("    env->DeleteLocalRef(j_${it.name});\n") }
@@ -1253,7 +1268,8 @@ static jsi::Value rdma_suspend_${fn.name}(jsi::Runtime& r, JavaVM* jvm, const js
         val typeDesc = methodTypeDesc(m)
         val hasDefaults = m.parameters.any { it.hasDefault }
         sb.append("""
-static jsi::Value rdma_suspend_${cls.className}_${m.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value* args, size_t count) {
+static jsi::Value rdma_suspend_method_${cls.jniId}_${m.name}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value* argv, size_t count) {
+    const RdmaHostArgs args(r, argv, count, ${m.parameters.indexOfLast { !it.hasDefault } + 3});
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
@@ -1276,7 +1292,7 @@ static jsi::Value rdma_suspend_${cls.className}_${m.name}(jsi::Runtime& r, JavaV
         if (paramsCall.isNotEmpty()) parts.add(paramsCall)
         if (hasDefaults) parts.add("mask")
         val callSuffix = if (parts.isEmpty()) "" else ", " + parts.joinToString(", ")
-        sb.append("    env->CallStaticVoidMethod(g_rdmaCache.suspendClazz, g_rdmaCache.suspend_${cls.className}_${m.name}Async, completionId, receiver$callSuffix);\n")
+        sb.append("    env->CallStaticVoidMethod(g_rdmaCache.suspendClazz, g_rdmaCache.suspend_${cls.jniId}_${m.name}Async, completionId, receiver$callSuffix);\n")
         sb.append("    checkAndThrowJs(env, r);\n")
         m.parameters.filter { it.type == "kotlin.String" }.forEach { sb.append("    env->DeleteLocalRef(j_${it.name});\n") }
         sb.append("    return jsi::Value::undefined();\n}\n\n")
@@ -1286,24 +1302,24 @@ static jsi::Value rdma_suspend_${cls.className}_${m.name}(jsi::Runtime& r, JavaV
     private fun suspendFunctionRegistration(fn: RdmaFunctionInfo): String = """
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "_${fn.name}Async"), ${fn.parameters.size + 1},
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.async(fn.name)}"), ${fn.parameters.size + 1},
             [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_suspend_${fn.name}(r, jvm, args, count);
+                return rdma_suspend_fn_${fn.jniId}(r, jvm, args, count);
             }
         );
-        rdma.setProperty(rt, "_${fn.name}Async", std::move(fn));
+        ${packageLocal(fn.kotlinPackage)}.setProperty(rt, "${RdmaBridgeNames.async(fn.name)}", std::move(fn));
     }
 """
 
     private fun suspendMethodRegistration(cls: RdmaClassInfo, m: MethodInfo): String = """
     {
         auto fn = jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, "_${cls.className}_${m.name}Async"), ${m.parameters.size + 2},
+            rt, jsi::PropNameID::forAscii(rt, "${RdmaBridgeNames.asyncMethod(cls.className, m.name)}"), ${m.parameters.size + 2},
             [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_suspend_${cls.className}_${m.name}(r, jvm, args, count);
+                return rdma_suspend_method_${cls.jniId}_${m.name}(r, jvm, args, count);
             }
         );
-        rdma.setProperty(rt, "_${cls.className}_${m.name}Async", std::move(fn));
+        ${packageLocal(cls.packageName)}.setProperty(rt, "${RdmaBridgeNames.asyncMethod(cls.className, m.name)}", std::move(fn));
     }
 """
 
@@ -1360,7 +1376,7 @@ static jsi::Value rdma_suspend_${cls.className}_${m.name}(jsi::Runtime& r, JavaV
             return "    ${type.cppType} cpp_${p.name} = ${type.jsExtract(idx, "r")};\n"
         }
         if (isEnumType(p.type)) {
-            val enumName = p.type.substringAfterLast('.')
+            val enumName = jniId(p.type)
             return "    jobject arg_${p.name} = nullptr;\n" +
                 "    if (${notUndef()}!args[$idx].isNull()) {\n" +
                 "        std::string cpp_${p.name} = args[$idx].getString(r).utf8(r);\n" +
@@ -1438,7 +1454,7 @@ static jsi::Value rdma_suspend_${cls.className}_${m.name}(jsi::Runtime& r, JavaV
         if (enums.isEmpty()) return ""
         val sb = StringBuilder()
         for (e in enums) {
-            val n = e.enumName
+            val n = e.jniId
             sb.append("""
 static jsi::Value rdma_enum_${n}_ordinal(jsi::Runtime& r, JavaVM* jvm, const jsi::Value* args, size_t count) {
     JNIEnv* env = nullptr;
@@ -1478,7 +1494,7 @@ static jsi::Value rdma_enum_${n}_valueof(jsi::Runtime& r, JavaVM* jvm, const jsi
     }
 
     private fun staticImpl(info: RdmaClassInfo, static: StaticInfo, allClasses: List<RdmaClassInfo>): String {
-        val cacheVar = "${info.className.lowercase()}_cache"
+        val cacheVar = "${info.jniId}_cache"
         val body = when {
             isEnumType(static.type) -> {
                 val nullCheck = if (static.nullable) {
@@ -1506,7 +1522,7 @@ $nullCheck    auto jname = (jstring)env->CallObjectMethod(jret, g_rdmaCache.enum
                     "    jobject globalRet = env->NewGlobalRef(jret);\n" +
                         "    env->DeleteLocalRef(jret);\n" +
                         "    env->DeleteLocalRef(companion);\n" +
-                        "    return create${rdma.className}Wrapper(r, jvm, globalRet);\n"
+                        "    return create${rdma.jniId}Wrapper(r, jvm, globalRet);\n"
                 } else {
                     "    auto ret = wrapAny(r, jvm, jret);\n" +
                         "    env->DeleteLocalRef(jret);\n" +
@@ -1554,7 +1570,7 @@ $nullCheck    auto ret = rdmaJStringToJs(env, r, jret);
             }
         }
         return """
-static jsi::Value rdma_static_${info.className}_${static.name}(jsi::Runtime& r, JavaVM* jvm) {
+static jsi::Value rdma_static_${info.jniId}_${static.name}(jsi::Runtime& r, JavaVM* jvm) {
     JNIEnv* env = nullptr;
     jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     JniLocalFrame localFrame_(env);
@@ -1568,9 +1584,9 @@ $body}
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "${staticJsName(info, static)}"), 0,
             [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-                return rdma_static_${info.className}_${static.name}(r, jvm);
+                return rdma_static_${info.jniId}_${static.name}(r, jvm);
             });
-        rdma.setProperty(rt, "${staticJsName(info, static)}", std::move(fn));
+        ${packageLocal(info.packageName)}.setProperty(rt, "${staticJsName(info, static)}", std::move(fn));
     }
 """
 
@@ -1607,7 +1623,7 @@ $body}
             }
             is RdmaType.Ref -> {
                 if (isEnumType(t.fqn)) {
-                    val enumName = t.fqn.substringAfterLast('.')
+                    val enumName = jniId(t.fqn)
                     "    jobject arg_${p.name} = nullptr;\n" +
                         "    if (${notUndef()}!args[$i].isNull()) {\n" +
                         "        std::string cpp_${p.name} = args[$i].getString(r).utf8(r);\n" +
@@ -1653,14 +1669,9 @@ $body}
                 val descs = RdmaCallbackDescs.joined(t.parameters)
                 val setDescs = (if (descs.isEmpty()) "" else "    rdmaBlockSetParamDescs(id_${p.name}, \"$descs\");\n") +
                     resultDescLine("id_${p.name}", t, "    ")
-                if (guarded) {
-                    "    jlong id_${p.name} = 0;\n" +
-                        "    if (!args[$i].isUndefined()) { id_${p.name} = (jlong)args[$i].getNumber(); } else { mask |= (1 << $i); }\n" +
-                        "    jobject arg_${p.name} = createRdmaFunction(env, $arity, id_${p.name});\n" + setDescs
-                } else {
-                    "    jlong id_${p.name} = (jlong)args[$i].getNumber();\n" +
-                        "    jobject arg_${p.name} = createRdmaFunction(env, $arity, id_${p.name});\n" + setDescs
-                }
+                "    jlong id_${p.name} = args[$i].isNumber() ? (jlong)args[$i].getNumber() : 0;\n" +
+                    "    jobject arg_${p.name} = id_${p.name} ? createRdmaFunction(env, $arity, id_${p.name}) : nullptr;\n" +
+                    setDescs + maskLine()
             }
             is RdmaType.UnitType -> ""
         }
@@ -1697,39 +1708,39 @@ $body}
             .joinToString("") { "    env->DeleteLocalRef(j_${it.name});\n" }
         return when (val t = ret.type) {
             is RdmaType.UnitType ->
-                "    env->CallStaticVoidMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                "    env->CallStaticVoidMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                     "    checkAndThrowJs(env, r);\n" +
                     "$deleteJStrings    return jsi::Value::undefined();\n"
             is RdmaType.Primitive -> when (t.fqn) {
                 "kotlin.String" ->
-                    "    auto jret = (jstring)env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                    "    auto jret = (jstring)env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                         "    checkAndThrowJs(env, r);\n" +
                         (if (ret.nullable) "    if (jret == nullptr) return jsi::Value::null();\n" else "") +
                         "    auto ret = rdmaJStringToJs(env, r, jret); if (jret) env->DeleteLocalRef(jret);\n$deleteJStrings    return ret;\n"
-                "kotlin.Int" -> "    auto result = env->CallStaticIntMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return jsi::Value((double)result);\n"
-                "kotlin.Boolean" -> "    auto result = env->CallStaticBooleanMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return jsi::Value(result == JNI_TRUE);\n"
-                "kotlin.Double", "kotlin.Float" -> "    auto result = env->CallStaticDoubleMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return jsi::Value(result);\n"
-                "kotlin.Long" -> "    auto result = env->CallStaticLongMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return rdmaLongToJs(r, (long long)result); // guarded crossing\n"
+                "kotlin.Int" -> "    auto result = env->CallStaticIntMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return jsi::Value((double)result);\n"
+                "kotlin.Boolean" -> "    auto result = env->CallStaticBooleanMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return jsi::Value(result == JNI_TRUE);\n"
+                "kotlin.Double", "kotlin.Float" -> "    auto result = env->CallStaticDoubleMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return jsi::Value(result);\n"
+                "kotlin.Long" -> "    auto result = env->CallStaticLongMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n    checkAndThrowJs(env, r);\n$deleteJStrings    return rdmaLongToJs(r, (long long)result); // guarded crossing\n"
                 else -> "    return jsi::Value::undefined();\n"
             }
             is RdmaType.Ref -> {
                 if (isEnumType(t.fqn)) {
                     // Enum returns cross as their name string.
-                    "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                    "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                         "    checkAndThrowJs(env, r);\n" +
                         (if (ret.nullable) "    if (jret == nullptr) return jsi::Value::null();\n" else "") +
                         "    auto jname = (jstring)env->CallObjectMethod(jret, g_rdmaCache.enumName);\n" +
                         "    auto cstr = env->GetStringUTFChars(jname, nullptr); auto ret = jsi::String::createFromUtf8(r, cstr); env->ReleaseStringUTFChars(jname, cstr); env->DeleteLocalRef(jname);\n" +
                         "    env->DeleteLocalRef(jret);\n$deleteJStrings    return ret;\n"
                 } else {
-                    val cls = allClasses.find { it.qualifiedName == t.fqn }?.className
+                    val cls = allClasses.find { it.qualifiedName == t.fqn }?.jniId
                     if (cls == null) {
-                        "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                        "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                             "    checkAndThrowJs(env, r);\n" +
                             (if (ret.nullable) "    if (jret == nullptr) return jsi::Value::null();\n" else "") +
                             "    auto ret = wrapAny(r, jvm, jret);\n    env->DeleteLocalRef(jret);\n$deleteJStrings    return ret;\n"
                     } else {
-                        "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                        "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                             "    checkAndThrowJs(env, r);\n" +
                             (if (ret.nullable) "    if (jret == nullptr) return jsi::Value::null();\n" else "") +
                             "    jobject globalRet = env->NewGlobalRef(jret);\n    env->DeleteLocalRef(jret);\n$deleteJStrings    return create${cls}Wrapper(r, jvm, globalRet);\n"
@@ -1738,19 +1749,19 @@ $body}
             }
             is RdmaType.ListType -> {
                 val elem = typeName(t.element)
-                "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                     "    checkAndThrowJs(env, r);\n" +
                     "    if (jret != nullptr) {\n        jobject globalRet = env->NewGlobalRef(jret);\n        env->DeleteLocalRef(jret);\n        return createListHandle(r, jvm, globalRet, \"$elem\");\n    }\n$deleteJStrings    return jsi::Value::null();\n"
             }
             is RdmaType.MapType -> {
                 val key = typeName(t.key)
                 val value = typeName(t.value)
-                "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                     "    checkAndThrowJs(env, r);\n" +
                     "    if (jret != nullptr) {\n        jobject globalRet = env->NewGlobalRef(jret);\n        env->DeleteLocalRef(jret);\n        return createMapHandle(r, jvm, globalRet, \"$key\", \"$value\");\n    }\n$deleteJStrings    return jsi::Value::null();\n"
             }
             is RdmaType.FunctionType ->
-                "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.name}_clazz, g_rdmaCache.fn_${fn.name}_method$callSuffix);\n" +
+                "    auto jret = env->CallStaticObjectMethod(g_rdmaCache.fn_${fn.jniId}_clazz, g_rdmaCache.fn_${fn.jniId}_method$callSuffix);\n" +
                     "    checkAndThrowJs(env, r);\n" +
                     "    auto ret = rdmaWrapNativeFunction(r, jvm, jret, \"${RdmaCallbackDescs.joined(t.parameters)}\", \"${RdmaCallbackDescs.of(t.returnType)}\");\n" +
                     "    if (jret) env->DeleteLocalRef(jret);\n$deleteJStrings    return ret;\n"

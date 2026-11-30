@@ -15,12 +15,17 @@
  */
 package io.github.dendygrobovshik.kardman.tests
 
+import io.github.dendygrobovshik.kardman.kernel.RdmaAnalysisMerge
+import io.github.dendygrobovshik.kardman.kernel.RdmaBaseline
 import io.github.dendygrobovshik.kardman.kernel.RdmaSignatureClassifier
+import io.github.dendygrobovshik.kardman.types.RdmaAnalysis
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaParameterSignature
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -36,10 +41,14 @@ class RdmaSignatureClassifierTest {
             hash = "h",
             isRdma = isRdma,
             signature = params,
+            returnType = "kotlin.Int",
         )
 
+    private fun baseline(vararg declarations: RdmaDeclaration) =
+        RdmaBaseline.signaturesOf(RdmaAnalysis("a", declarations.toList(), emptyList()))
+
     private fun errors(old: List<RdmaParameterSignature>, new: List<RdmaParameterSignature>): List<String> =
-        RdmaSignatureClassifier.classify(mapOf("a.foo" to old), listOf(decl("a.foo", new))).errors
+        RdmaSignatureClassifier.classify(baseline(decl("a.foo", old)), listOf(decl("a.foo", new))).errors
 
     // --- compatible ----------------------------------------------------------
 
@@ -131,12 +140,51 @@ class RdmaSignatureClassifierTest {
         )
     }
 
+    @Test
+    fun `an appended default does not excuse a return type change`() {
+        val old = decl("a.price", emptyList())
+        val current = old.copy(signature = listOf(sig("currency", "kotlin.String", true)), returnType = "kotlin.String")
+        val message = RdmaSignatureClassifier.classify(baseline(old), listOf(current)).errors.single()
+        assertContains(message, "a.price: return type changed from 'kotlin.Int' to 'kotlin.String'")
+    }
+
+    @Test
+    fun `a missing return type cannot silently disable the release check`() {
+        val current = decl("a.price", emptyList())
+        val previous = baseline(current)
+        assertContains(RdmaSignatureClassifier.classify(previous.copy(returnTypes = emptyMap()), listOf(current)).errors.single(), "committed signature baseline")
+        assertContains(RdmaSignatureClassifier.classify(previous, listOf(current.copy(returnType = null))).errors.single(), "kernel analysis")
+    }
+
+    @Test
+    fun `a platform-specific result cannot be hidden by analysis ordering`() {
+        val price = decl("a.price", emptyList())
+        val android = RdmaAnalysis("a", listOf(price), emptyList())
+        val ios = android.copy(declarations = listOf(price.copy(returnType = "kotlin.String")))
+        for (analyses in listOf(listOf(android, ios), listOf(ios, android))) {
+            val error = assertFailsWith<IllegalArgumentException> { RdmaAnalysisMerge.merge(analyses) }
+            assertContains(error.message.orEmpty(), "a.price")
+            assertContains(error.message.orEmpty(), "kotlin.Int")
+            assertContains(error.message.orEmpty(), "kotlin.String")
+        }
+    }
+
+    @Test
+    fun `merging platforms keeps a public function when a private property shares its name`() {
+        val price = decl("a.price", emptyList())
+        val cache = price.copy(kind = RdmaSymbolKind.TOP_LEVEL_PROPERTY, isRdma = false, signature = null, returnType = null)
+        val android = RdmaAnalysis("a", listOf(cache, price), emptyList())
+        val ios = android.copy(declarations = listOf(price, cache))
+        val merged = RdmaAnalysisMerge.merge(listOf(android, ios))
+        assertEquals("kotlin.Int", RdmaBaseline.signaturesOf(merged).returnTypes["a.price"])
+    }
+
     // --- scoping -------------------------------------------------------------
 
     @Test
     fun `non-RDMA declarations are ignored`() {
         val report = RdmaSignatureClassifier.classify(
-            mapOf("a.foo" to listOf(sig("a"), sig("b"))),
+            baseline(decl("a.foo", listOf(sig("a"), sig("b")))),
             listOf(decl("a.foo", listOf(sig("b"), sig("a")), isRdma = false)),
         )
         assertFalse(report.hasErrors)
@@ -144,7 +192,7 @@ class RdmaSignatureClassifierTest {
 
     @Test
     fun `newly added symbols have no baseline to compare against`() {
-        val report = RdmaSignatureClassifier.classify(emptyMap(), listOf(decl("a.new", listOf(sig("a")))))
+        val report = RdmaSignatureClassifier.classify(baseline(), listOf(decl("a.new", listOf(sig("a")))))
         assertFalse(report.hasErrors)
     }
 }

@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.ConstructorInfo
 import io.github.dendygrobovshik.kardman.types.MethodInfo
 import io.github.dendygrobovshik.kardman.types.ParameterInfo
@@ -34,12 +35,50 @@ import kotlin.test.assertTrue
 
 class CppGeneratorTest {
 
+    private fun id(name: String, pkg: String = "com.example.kernel") = RdmaBridgeNames.nativeId(pkg, name)
+
+    @Test
+    fun `same short names in different packages have independent JNI targets and package exports`() {
+        val packages = listOf("pkg.a", "pkg.A")
+        val classes = packages.map { pkg ->
+            createPerson().copy(
+                packageName = pkg,
+                qualifiedName = "$pkg.Person",
+                methods = listOf(MethodInfo("getAge", "kotlin.Int", listOf(ParameterInfo("year", "kotlin.Int")))),
+            )
+        }
+        val functions = packages.map { pkg ->
+            RdmaFunctionInfo("load", "$pkg.load", "$pkg.ApiKt", false, emptyList(), RdmaTypeRef(RdmaType.UnitType))
+        }
+        val files = generate(classes, functions)
+        val bridge = files.getValue("RdmaBridge.cpp")
+        val cache = files.getValue("RdmaJniCache.cpp")
+        assertTrue(files.keys.map { it.lowercase() }.distinct().size == files.size)
+        for ((index, pkg) in packages.sorted().withIndex()) {
+            val classId = id("Person", pkg)
+            val fnId = id("load", pkg)
+            val exports = "pkg_" + id("exports", pkg)
+            val proxy = files.getValue("RdmaProxy_$index.cpp")
+            assertContains(proxy, "#include \"RdmaProxy_$index.h\"")
+            assertContains(proxy, "${classId}NativeState::")
+            assertContains(bridge, "#include \"RdmaProxy_$index.h\"")
+            assertContains(proxy, "proto.setProperty(rt, \"getAge\"")
+            assertContains(proxy, "proto.setProperty(rt, \"${RdmaBridgeNames.getter("age")}\"")
+            assertContains(bridge, "auto $exports = rdmaPackageObject(rt, \"${RdmaBridgeNames.packageObject(pkg)}\")")
+            assertContains(bridge, "$exports.setProperty(rt, \"load\"")
+            assertContains(bridge, "$exports.setProperty(rt, \"${RdmaBridgeNames.factory("Person")}\"")
+            assertContains(bridge, "if (className == \"$pkg.Person\")")
+            assertContains(bridge, "return rdma_fn_${fnId}(r, jvm")
+            assertContains(cache, "g_rdmaCache.fn_${fnId}_method = env->GetStaticMethodID(g_rdmaCache.fn_${fnId}_clazz, \"load\"")
+        }
+    }
+
     @Test
     fun `generates all expected files for Person class`() {
         val generated = generate(createPerson())
 
-        assertTrue("PersonProxy.h" in generated, "Missing PersonProxy.h, got: ${generated.keys}")
-        assertTrue("PersonProxy.cpp" in generated, "Missing PersonProxy.cpp")
+        assertTrue("RdmaProxy_0.h" in generated, "Missing RdmaProxy_0.h, got: ${generated.keys}")
+        assertTrue("RdmaProxy_0.cpp" in generated, "Missing RdmaProxy_0.cpp")
         assertTrue("RdmaBridge.h" in generated, "Missing RdmaBridge.h")
         assertTrue("RdmaBridge.cpp" in generated, "Missing RdmaBridge.cpp")
         assertTrue("RdmaJniCache.h" in generated, "Missing RdmaJniCache.h")
@@ -51,12 +90,12 @@ class CppGeneratorTest {
         val generated = generate(createPerson())
         val cacheH = generated["RdmaJniCache.h"] ?: error("RdmaJniCache.h not generated")
 
-        assertContains(cacheH, "PersonCache")
+        assertContains(cacheH, "${id("Person")}Cache")
         assertContains(cacheH, "jmethodID constructor")
         assertContains(cacheH, "jmethodID method_toString")
         assertContains(cacheH, "jmethodID getter_name")
         assertContains(cacheH, "jmethodID getter_age")
-        assertContains(cacheH, "person_cache")
+        assertContains(cacheH, "${id("Person")}_cache")
     }
 
     @Test
@@ -64,9 +103,9 @@ class CppGeneratorTest {
         val generated = generate(createPerson())
         val bridgeCpp = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
 
-        assertContains(bridgeCpp, "createPerson")
-        assertContains(bridgeCpp, "rdma.setProperty")
-        assertContains(bridgeCpp, """PropNameID::forAscii(rt, "createPerson")""")
+        assertContains(bridgeCpp, "${RdmaBridgeNames.factory("Person")}")
+        assertContains(bridgeCpp, "pkg_${id("exports")}.setProperty")
+        assertContains(bridgeCpp, """PropNameID::forAscii(rt, "${RdmaBridgeNames.factory("Person")}")""")
     }
 
     @Test
@@ -84,11 +123,11 @@ class CppGeneratorTest {
 
         val generated = generate(*classes.toTypedArray())
 
-        assertTrue("PersonProxy.h" in generated, "Missing Person files")
-        assertTrue("VampierProxy.h" in generated, "Missing Vampier files")
+        assertTrue("RdmaProxy_0.h" in generated, "Missing Person files")
+        assertTrue("RdmaProxy_1.h" in generated, "Missing Vampier files")
         val bridgeCpp = generated["RdmaBridge.cpp"] ?: error("Bridge not generated")
-        assertContains(bridgeCpp, "createPerson")
-        assertContains(bridgeCpp, "createVampier")
+        assertContains(bridgeCpp, "${RdmaBridgeNames.factory("Person")}")
+        assertContains(bridgeCpp, "${RdmaBridgeNames.factory("Vampier")}")
     }
 
     @Test
@@ -102,10 +141,10 @@ class CppGeneratorTest {
         )
 
         val generated = generate(mutable)
-        val cpp = generated["DeviceProxy.cpp"] ?: error("Not generated")
-        assertContains(cpp, "setStatus")
-        assertContains(cpp, "PropNameID::forAscii(rt, \"setStatus\")")
-        assertContains(cpp, "setProperty(rt, \"setStatus\"")
+        val cpp = generated["RdmaProxy_0.cpp"] ?: error("Not generated")
+        assertContains(cpp, "${RdmaBridgeNames.setter("status")}")
+        assertContains(cpp, "PropNameID::forAscii(rt, \"${RdmaBridgeNames.setter("status")}\")")
+        assertContains(cpp, "setProperty(rt, \"${RdmaBridgeNames.setter("status")}\"")
     }
 
     @Test
@@ -123,14 +162,14 @@ class CppGeneratorTest {
         )
 
         val generated = generate(mutable)
-        val cpp = generated["DeviceProxy.cpp"] ?: error("Not generated")
+        val cpp = generated["RdmaProxy_0.cpp"] ?: error("Not generated")
 
         // The setter lives on the shared class prototype (docs/design/runtime_rework.md §3.7) …
-        val register = cpp.substringAfter("registerDeviceBridge(").substringBefore("createDeviceInstance(")
-        assertContains(register, """proto.setProperty(rt, "setStatus"""")
+        val register = cpp.substringAfter("register${id("Device")}Bridge(").substringBefore("create${id("Device")}Instance(")
+        assertContains(register, """proto.setProperty(rt, "${RdmaBridgeNames.setter("status")}"""")
         // … and both the rehydration path and the constructor path create proxies from it.
-        val wrapper = cpp.substringAfter("jsi::Object createDeviceWrapper(")
-        assertContains(wrapper, "jsi::Object::create(rt, jsi::Value(rt, *g_DeviceProto))")
+        val wrapper = cpp.substringAfter("jsi::Object create${id("Device")}Wrapper(")
+        assertContains(wrapper, "jsi::Object::create(rt, jsi::Value(rt, *g_${id("Device")}Proto))")
     }
 
     @Test
@@ -156,10 +195,10 @@ class CppGeneratorTest {
         assertContains(cacheCpp, "\"getCenter\"")
 
         val bridgeCpp = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
-        assertContains(bridgeCpp, "rdma_static_Alignment_Center")
+        assertContains(bridgeCpp, "rdma_static_${id("Alignment")}_Center")
         assertContains(bridgeCpp, "GetStaticObjectField")
-        assertContains(bridgeCpp, "createAlignmentWrapper")
-        assertContains(bridgeCpp, """PropNameID::forAscii(rt, "alignmentCenter")""")
+        assertContains(bridgeCpp, "create${id("Alignment")}Wrapper")
+        assertContains(bridgeCpp, """PropNameID::forAscii(rt, "${RdmaBridgeNames.staticMember("Alignment", "Center")}")""")
     }
 
     @Test
@@ -181,7 +220,7 @@ class CppGeneratorTest {
         ))
 
         val generated = generate(classes)
-        val cpp = generated["PersonProxy.cpp"] ?: error("Not generated")
+        val cpp = generated["RdmaProxy_0.cpp"] ?: error("Not generated")
         assertContains(cpp, "= nullptr")
         assertContains(cpp, "isNull()")
         assertContains(cpp, "return jsi::Value::null()")
@@ -200,7 +239,7 @@ class CppGeneratorTest {
         )
 
         val generated = generate(listOf(info))
-        val cpp = generated["WidgetProxy.cpp"] ?: error("Not generated")
+        val cpp = generated["RdmaProxy_0.cpp"] ?: error("Not generated")
 
         // Cross-module param is marshaled through the module-independent base state.
         assertContains(cpp, "static_pointer_cast<RdmaObjectNativeState>")
@@ -221,15 +260,15 @@ class CppGeneratorTest {
         )
 
         val generated = generate(listOf(info))
-        val cpp = generated["PersonProxy.cpp"] ?: error("Not generated")
+        val cpp = generated["RdmaProxy_0.cpp"] ?: error("Not generated")
 
-        assertContains(cpp, "createPersonWrapper")
+        assertContains(cpp, "create${id("Person")}Wrapper")
     }
 
     @Test
     fun `method calls capture host exceptions`() {
         val generated = generate(createPerson())
-        val cpp = generated["PersonProxy.cpp"] ?: error("PersonProxy.cpp not generated")
+        val cpp = generated["RdmaProxy_0.cpp"] ?: error("RdmaProxy_0.cpp not generated")
         assertContains(cpp, "checkAndThrowJs(env, r)", message = "method JNI calls should capture host exceptions")
     }
 
@@ -254,13 +293,13 @@ class CppGeneratorTest {
         val generated = files.mapValues { it.value.use { it.toString("UTF-8") } }
 
         val bridge = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
-        assertContains(bridge, "rdma_suspend_computeSum")
+        assertContains(bridge, "rdma_suspend_fn_${id("computeSum")}")
         assertContains(bridge, "rdmaRegisterSuspendResultType(completionId, \"kotlin.Int\")")
-        assertContains(bridge, """PropNameID::forAscii(rt, "_computeSumAsync")""")
+        assertContains(bridge, """PropNameID::forAscii(rt, "${RdmaBridgeNames.async("computeSum")}")""")
 
         val cache = generated["RdmaJniCache.cpp"] ?: error("RdmaJniCache.cpp not generated")
         assertContains(cache, "suspendClazz")
-        assertContains(cache, "suspend_fn_computeSumAsync")
+        assertContains(cache, "suspend_fn_${id("computeSum")}Async")
     }
 
     @Test
@@ -279,11 +318,11 @@ class CppGeneratorTest {
         val generated = files.mapValues { it.value.use { it.toString("UTF-8") } }
 
         val bridge = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
-        assertContains(bridge, "rdma_suspend_SuspendService_fetch")
-        assertContains(bridge, """PropNameID::forAscii(rt, "_SuspendService_fetchAsync")""")
+        assertContains(bridge, "rdma_suspend_method_${id("SuspendService")}_fetch")
+        assertContains(bridge, """PropNameID::forAscii(rt, "${RdmaBridgeNames.asyncMethod("SuspendService", "fetch")}")""")
 
         // The suspend method must not be generated as a synchronous proxy method.
-        val proxy = generated["SuspendServiceProxy.cpp"] ?: error("SuspendServiceProxy.cpp not generated")
+        val proxy = generated["RdmaProxy_0.cpp"] ?: error("RdmaProxy_0.cpp not generated")
         assertFalse(proxy.contains("SuspendService_fetch("), "suspend method should not get a sync proxy method")
     }
 
@@ -318,7 +357,7 @@ class CppGeneratorTest {
 
         cases.forEachIndexed { i, (_, desc) ->
             assertContains(bridge, "rdmaRegisterSuspendResultType(completionId, \"$desc\")")
-            assertContains(bridge, "rdma_suspend_suspendCase$i")
+            assertContains(bridge, "rdma_suspend_fn_${id("suspendCase$i")}")
         }
     }
 
@@ -340,7 +379,7 @@ class CppGeneratorTest {
         val generated = generate(emptyList(), listOf(fn))
         val bridge = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
 
-        assertContains(bridge, "rdma_fn_echoLong(jsi::Runtime& r,")
+        assertContains(bridge, "rdma_fn_${id("echoLong")}(jsi::Runtime& r,")
         assertContains(bridge, "rdmaCheckedJLong(r, args[0])")
         assertContains(bridge, "rdmaLongToJs(r,")
         assertFalse(bridge.contains("rdmaCheckedJLong(rt,"), "template leaked the wrong runtime name")
@@ -390,17 +429,17 @@ class CppGeneratorTest {
         assertContains(cacheH, "jclass enumClazz")
         assertContains(cacheH, "jmethodID enumName")
         assertContains(cacheH, "jmethodID enumOrdinal")
-        assertContains(cacheH, "jclass enum_HttpMethod_clazz")
-        assertContains(cacheH, "jmethodID enum_HttpMethod_valueOf")
+        assertContains(cacheH, "jclass enum_${id("HttpMethod")}_clazz")
+        assertContains(cacheH, "jmethodID enum_${id("HttpMethod")}_valueOf")
 
         val bridgeCpp = generated["RdmaBridge.cpp"] ?: error("RdmaBridge.cpp not generated")
-        assertContains(bridgeCpp, """rdma.setProperty(rt, "httpMethodOrdinal"""")
-        assertContains(bridgeCpp, """rdma.setProperty(rt, "httpMethodValueOf"""")
-        assertContains(bridgeCpp, "rdma_enum_HttpMethod_ordinal")
-        assertContains(bridgeCpp, "rdma_enum_HttpMethod_valueof")
+        assertContains(bridgeCpp, """pkg_${id("exports")}.setProperty(rt, "${RdmaBridgeNames.enumOrdinal("HttpMethod")}"""")
+        assertContains(bridgeCpp, """pkg_${id("exports")}.setProperty(rt, "${RdmaBridgeNames.enumValueOf("HttpMethod")}"""")
+        assertContains(bridgeCpp, "rdma_enum_${id("HttpMethod")}_ordinal")
+        assertContains(bridgeCpp, "rdma_enum_${id("HttpMethod")}_valueof")
 
         val bridgeCppAll = bridgeCpp
-        assertContains(bridgeCppAll, "enum_HttpMethod_valueOf")
+        assertContains(bridgeCppAll, "enum_${id("HttpMethod")}_valueOf")
         assertContains(bridgeCppAll, "CallObjectMethod(jret, g_rdmaCache.enumName)")
     }
 

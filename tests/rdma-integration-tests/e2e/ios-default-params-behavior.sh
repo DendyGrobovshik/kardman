@@ -102,6 +102,11 @@ step_2_run_and_assert() {
 
     xcrun simctl terminate "$id" "$BUNDLE_ID" 2>/dev/null || true
     xcrun simctl install "$id" "$app"
+    local dev
+    dev="$(xcrun simctl get_app_container "$id" "$BUNDLE_ID" data)/Documents/rdma"
+    mkdir -p "$dev"
+    "$ROOT_DIR/third_party/bin/hermesc" -O -emit-binary -out "$dev/retained-test.hbc" \
+        "$ROOT_DIR/tests/rdma-integration-tests/fixtures/retained-defaults.js"
 
     xcrun simctl launch --console-pty "$id" "$BUNDLE_ID" > "$log" 2>&1 &
     LAUNCH_PID=$!
@@ -118,6 +123,14 @@ step_2_run_and_assert() {
     # and the empty-lambda default must be resolved on the native side.
     wait_marker "$log" "WIDGET_TEXT_DEFAULT: title: default"
     wait_marker "$log" "WIDGET_COLUMN_DEFAULT"
+    wait_marker "$log" "RETAINED_DEFAULTS: OK"
+
+    xcrun simctl terminate "$id" "$BUNDLE_ID"
+    wait "$LAUNCH_PID" 2>/dev/null || true
+    SIMCTL_CHILD_RDMA_SCREEN=fixture:defaults/main xcrun simctl launch --console-pty "$id" "$BUNDLE_ID" > "$log" 2>&1 &
+    LAUNCH_PID=$!
+    wait_marker "$log" "RETAINED_WIDGET: OK"
+    rm -f "$dev/retained-test.hbc"
 
     kill "$LAUNCH_PID" 2>/dev/null || true
     LAUNCH_PID=""

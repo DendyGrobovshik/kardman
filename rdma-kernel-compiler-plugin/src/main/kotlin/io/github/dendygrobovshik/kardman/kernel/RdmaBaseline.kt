@@ -18,8 +18,8 @@ package io.github.dendygrobovshik.kardman.kernel
 import io.github.dendygrobovshik.kardman.types.RdmaAnalysis
 import io.github.dendygrobovshik.kardman.types.RdmaHashesFile
 import io.github.dendygrobovshik.kardman.types.RdmaParameterSignature
-import io.github.dendygrobovshik.kardman.types.RdmaSignatureEntry
 import io.github.dendygrobovshik.kardman.types.RdmaSignaturesFile
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import java.io.File
 
@@ -61,34 +61,34 @@ object RdmaBaseline {
 
     // --- signature baseline (used by the release-time signature classifier) ----
 
-    /** The lean `(name, type, hasDefault)` form committed to `rdma_signatures.json`. */
-    fun signaturesOf(analysis: RdmaAnalysis): Map<String, List<RdmaSignatureEntry>> =
-        analysis.declarations
-            .filter { it.isRdma && it.signature != null }
-            .associate { it.fqn to it.signature!!.map { p -> RdmaSignatureEntry(p.name, p.type, p.hasDefault) } }
+    fun signaturesOf(analysis: RdmaAnalysis): RdmaSignaturesFile {
+        val callables = analysis.declarations.filter { it.isRdma && it.signature != null }
+        return RdmaSignaturesFile(
+            analysis.moduleId,
+            signatures = callables.associate { it.fqn to it.signature.orEmpty().map(RdmaParameterSignature::toSignatureEntry) },
+            returnTypes = callables.mapNotNull { decl -> decl.returnType?.let { decl.fqn to it } }.toMap(),
+        )
+    }
 
-    /** Writes `<versionsDir>/<moduleId>/rdma_signatures.json`. */
     fun writeSignatures(analysis: RdmaAnalysis, versionsDir: File): File {
         val file = File(versionsDir, "${analysis.moduleId}/rdma_signatures.json")
         file.parentFile.mkdirs()
-        file.writeText(json.encodeToString(RdmaSignaturesFile.serializer(), RdmaSignaturesFile(analysis.moduleId, signaturesOf(analysis))))
+        file.writeText(json.encodeToString(RdmaSignaturesFile.serializer(), signaturesOf(analysis)))
         return file
     }
 
-    /**
-     * Reads `<versionsDir>/<moduleId>/rdma_signatures.json`, or an empty map if absent.
-     *
-     * The committed file only stores `(name, type, hasDefault)`; the classifier needs the full
-     * [RdmaParameterSignature] shape, so `defaultValue` is left null on read (it is never compared).
-     */
-    fun readSignatures(moduleId: String, versionsDir: File): Map<String, List<RdmaParameterSignature>> {
+    fun readSignatures(moduleId: String, versionsDir: File, previouslyReleased: Boolean): RdmaSignaturesFile {
         val file = File(versionsDir, "$moduleId/rdma_signatures.json")
-        if (!file.isFile) return emptyMap()
-        return try {
-            json.decodeFromString(RdmaSignaturesFile.serializer(), file.readText()).signatures
-                .mapValues { (_, list) -> list.map { e -> RdmaParameterSignature(e.name, e.type, e.hasDefault) } }
-        } catch (e: Exception) {
-            emptyMap()
+        if (!file.exists() && !previouslyReleased) return RdmaSignaturesFile(moduleId)
+        require(file.isFile) { "Missing signature baseline $file for previously released module $moduleId" }
+        val baseline = try {
+            json.decodeFromString(RdmaSignaturesFile.serializer(), file.readText())
+        } catch (error: SerializationException) {
+            throw IllegalArgumentException("Malformed signature baseline $file", error)
         }
+        require(baseline.moduleId == moduleId) {
+            "Signature baseline $file belongs to module ${baseline.moduleId}, expected $moduleId"
+        }
+        return baseline
     }
 }

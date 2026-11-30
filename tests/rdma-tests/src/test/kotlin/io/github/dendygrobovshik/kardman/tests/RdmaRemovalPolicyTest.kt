@@ -30,6 +30,7 @@ import io.github.dendygrobovshik.kardman.types.RdmaSymbolSources
 import org.junit.Test
 import java.io.File
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -168,17 +169,20 @@ class RdmaRemovalPolicyTest {
         )
         val analysis = RdmaAnalysis("m", declarations = emptyList())
         val files = RdmaPolyfillMaterializer.materializeRemoved(analysis, listOf("a.foo"), snapshot)
-        assertEquals(1, files.size)
+        assertEquals(1, files.count { "fun main()" in it.content })
         val content = files[0].content
         assertTrue(content.contains("fun foo(): Int = 1"))
         assertTrue(!content.contains("@RDMA"))
-        assertTrue(content.contains("js(\"RDMA\").foo = ::foo"))
+        assertTrue(content.contains("global.RDMA_a[\"foo\"] = ::`foo`"))
     }
 
     @Test
-    fun `r polyfill skips symbols missing from snapshot`() {
+    fun `r polyfill refuses a symbol missing from snapshot`() {
         val snapshot = RdmaSymbolSources("m", emptyMap())
         val analysis = RdmaAnalysis("m", declarations = emptyList())
-        assertEquals(emptyList(), RdmaPolyfillMaterializer.materializeRemoved(analysis, listOf("a.foo"), snapshot))
+        val failure = assertFailsWith<IllegalArgumentException> {
+            RdmaPolyfillMaterializer.materializeRemoved(analysis, listOf("a.foo"), snapshot)
+        }
+        assertTrue(failure.message.orEmpty().contains("a.foo"))
     }
 }

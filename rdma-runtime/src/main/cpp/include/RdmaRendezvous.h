@@ -166,7 +166,7 @@ void rdmaEvalBuffer(std::shared_ptr<const facebook::jsi::Buffer> buffer, const s
 void rdmaEvalFile(const std::string& path);
 
 // Update point (compatibility.md §8.5): evaluates the files in order as ONE task on the Hermes
-// thread, so nothing runs between them. Files that cannot be mapped are skipped with a log line.
+// thread, so nothing runs between them. If a file cannot be mapped the batch is rejected before evaluation.
 void rdmaEvalFiles(const std::vector<std::string>& paths);
 
 // True once the runtime is ready and all enqueued evals have finished.
