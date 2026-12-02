@@ -19,6 +19,7 @@ import io.github.dendygrobovshik.kardman.types.RdmaConfig
 import io.github.dendygrobovshik.kardman.types.RdmaToml
 import org.gradle.api.GradleException
 import org.gradle.api.Project
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.provider.Provider
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -435,14 +436,17 @@ class RdmaPluginGradlePlugin : KotlinCompilerPluginSupportPlugin {
             val kernelContainer = project.rdmaConfig().kernel.project.ifEmpty { DEFAULT_KERNEL_PROJECT }
             val kernelRootPackage = project.rdmaConfig().kernel.rootPackage.ifEmpty { DEFAULT_KERNEL_ROOT_PACKAGE }
 
-            // Internal kernel modules are always visible; the plugin additionally sees
-            // its own user module `:kernel:user:<username>` — but only when that module
-            // actually exists (a plugin may live under a username with no user kernel module).
+            // Any kernel module on this compilation's classpath is accessible, including
+            // transitive project dependencies. Ownership does not restrict visibility.
             val internals = project.rdmaConfig().kernel.internals
-            val username = project.pluginUsername()
-            val ownModule = if (username.isEmpty()) null else "$kernelContainer:user:$username"
-
-            val visiblePaths = internals + listOfNotNull(ownModule)
+            val kernelDependencies = project.configurations
+                .getByName(kotlinCompilation.compileDependencyConfigurationName)
+                .incoming.resolutionResult.allComponents
+                .mapNotNull { it.id as? ProjectComponentIdentifier }
+                .map { it.projectPath }
+                .filter { it == kernelContainer || it.startsWith("$kernelContainer:") }
+                .sorted()
+            val visiblePaths = (internals + kernelDependencies).distinct()
                 .filter { project.rootProject.findProject(it) != null }
             val manifestPaths = visiblePaths.mapNotNull { kernelPath ->
                 project.rootProject.findProject(kernelPath)?.let { kp ->

@@ -198,8 +198,8 @@ reason:
   `filterIsInstance<Person>()` — a kernel object is a proxy, not an instance of the
   plugin-side class;
 - `Enum.values()` / `Enum.entries` of a kernel enum;
-- kernel symbols of modules the plugin may not see (only the `internal` modules and the
-  plugin's own user module);
+- kernel symbols outside the compilation's kernel manifests — add a Gradle dependency
+  on the kernel module to use its `@RDMA` API;
 - Compose symbols outside the list above.
 
 A `when` over a kernel enum without `else` gets one that throws: a newer kernel may have

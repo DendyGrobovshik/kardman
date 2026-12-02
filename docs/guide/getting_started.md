@@ -156,7 +156,7 @@ The framework modules are published as `io.github.dendygrobovshik.kardman:*:1.0`
    Each kernel module's package is derived from its path (`:kernel:user:alice` →
    `com.example.kernel.user.alice`); each plugin module's package is
    `rdmaPluginRootPackage.<username>`. A plugin sees the `rdmaKernelInternals` modules
-   plus its own `:kernel:user:<username>` module, nothing else.
+   and any kernel modules on its Gradle compilation classpath, including transitive dependencies.
 
    If `rdmaHermesc` is set but the file is absent, the plugin resolves the pinned
    `io.github.dendygrobovshik.kardman:hermesc:1.0:<os-arch>` from `mavenLocal`. Prefer

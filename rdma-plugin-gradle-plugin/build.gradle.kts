@@ -25,6 +25,9 @@ version = "1.0"
 dependencies {
     compileOnly(libs.kotlin.gradle.plugin.api)
     implementation(project(":rdma-types"))
+    testImplementation(libs.kotlin.gradle.plugin.api)
+    testImplementation(libs.kotlin.testJunit)
+    testImplementation(libs.junit)
 }
 
 gradlePlugin {

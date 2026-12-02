@@ -19,7 +19,7 @@ app's runtime when Kotlin/Compose/Hermes change — is covered in
 
 - **Plugin** — code written by the user and loaded dynamically.
 - **Live code** — any dynamic code that updates without an app update. Covers **plugin** and **polyfill**.
-- **Kernel** — the foundation code inside the app. Consists of our modules (`internal`, standard functionality) and user modules (`user:<username>`). Contains both emulatable and non-emulatable code (the latter only for `internal`).
+- **Kernel** — the foundation code inside the app. Consists of our modules (`internal`, standard functionality) and user modules (`user:<username>`). Both internal and user modules may contain emulatable and non-emulatable code.
 - **Native** — kernel code baked into the app and updated together with it.
 - **Bundle** — a unit of live-code loading. Kinds: **plugin bundle**, **polyfill bundle**, **delta bundle**.
 - **Polyfill** — a JS implementation of a kernel symbol, substituted instead of the native one. An **auto-polyfill** is generated automatically, a **manual polyfill** is written by a human.
@@ -71,7 +71,7 @@ The plugin has three numeric characteristics:
 
 > `[version, builtAgainstKernel, builtAgainstToolchain, minHost, module-deps]` + code.
 
-`module-deps` — the fixed set of kernel modules the plugin sees (`internal` + its own `user:*`). `H` comes from the app itself.
+`module-deps` — the kernel modules available to the plugin (`internal` + its Gradle kernel dependencies, including transitive dependencies). `H` comes from the app itself.
 
 ## 3. Use cases
 
@@ -82,7 +82,7 @@ The plugin has three numeric characteristics:
 5. We destructively change the public part of the kernel (remove a method, class).
 6. The user adds functionality to the kernel that can be emulated.
 7. The user removes their functionality from the kernel that can be emulated.
-8. The user requests functionality in the kernel that cannot be emulated.
+8. The user adds functionality to the kernel that cannot be emulated.
 9. The user releases a new version of the plugin that restores the previous behavior (regression fix).
 
 ### Comments
@@ -91,9 +91,9 @@ The plugin has three numeric characteristics:
 - **6** — an optimization: the user moves heavy logic (e.g. parsing) into the kernel. Until the next `release-static` this is a polyfill, then it is baked into the native; baking is invisible to the user.
 - **4** — if emulatable, no app update (hotfix): bump the counter, polyfill, `H` does not move. **A hotfix must not bump `minHost`** (see §9). If non-emulatable — only `release-static`.
 - **5, 7** — removal of public API. Removing an `@RDMA` symbol (ours or a user's) must go through `@Deprecated`: first the symbol is marked `@Deprecated` (transparent in code — the plugin developer sees a warning and migrates; `replaceWith`/LLM help), and only when nobody uses it is it removed (`changelog remove`). Removal without `@Deprecated`: for `internal` — **error** (release rejected); for a user module — **warning**: the release passes, and we back them up by serving `R` polyfills so old plugins don't break on new hosts.
-- **8** — non-emulatable functionality is added **only by us**; the user must justify it; then → case 4 → `release-static`.
+- **8** — non-emulatable functionality may be added to any kernel module; then → `release-static`.
 - **9** — there is no "rollback" as a backward move: we release a new version with the previous code, `version` grows forward, clients update via re-sync (§8.2). This is safer than moving the "current" version backward.
-- **Typical flow**: a simple user writes code in the plugin — it appears in the app by itself. An advanced user writes only business logic in the plugin and moves heavy parts into the kernel. Rarely — non-emulatable functionality is needed, and we add it on justification.
+- **Typical flow**: a simple user writes code in the plugin — it appears in the app by itself. An advanced user moves heavy logic into the kernel and may add non-emulatable functionality through a static release.
 - "Doesn't require an app update ≠ doesn't require a version bump": `release-dynamic` bumps the counter but does not move `H`.
 
 ## 4. Code organization
@@ -101,13 +101,13 @@ The plugin has three numeric characteristics:
 - Creating a plugin creates a new module.
 - Plugin code does **not** use functionality of other plugins.
 - Plugin code may use common kernel functionality.
-- Plugin code may use functionality from its "own" kernel modules (`user:*`; their owner is responsible for their compatibility).
+- Plugin code may use `@RDMA` functionality from any kernel module declared as a Gradle dependency; each module's owner is responsible for its compatibility.
 - The kernel has our modules with standard functionality (`internal`).
 - The user may create their own kernel module; it may be baked into the native at the next `release-static`.
-- In a **user kernel module** arbitrary system functions cannot be used (they won't compile to JS); for parsing/heavy computations the available features are enough.
+- A **user kernel module** may use platform APIs; non-emulatable functionality requires `release-static`, and plugins using it must declare a sufficient `minHost`.
 - The user is responsible for their own kernel module.
 - Code that must be available from a plugin is marked `@RDMA`.
-- **FQN collisions between modules are not a problem**: compile-time resolution goes by import (the plugin compiler knows which module's symbol is meant), and at runtime each module is already wrapped in its own namespace. Additionally, a plugin sees only `internal` + its own `user:*`, so a real overlap is almost impossible.
+- **FQN collisions between modules are not a problem**: compile-time resolution goes by import (the plugin compiler knows which module's symbol is meant), and at runtime each module is already wrapped in its own namespace.
 
 ## 5. Compatibility
 
@@ -508,4 +508,4 @@ All the complexity above is the internals of the system. The developer doesn't s
 - Writes tests for their own symbols.
 - Runs `release-dynamic`.
 
-Everything else — versions, polyfills, compatibility, migration via `@Deprecated` — the system does itself. From the developer we only need: remove symbols via `@Deprecated`, and ask us (with justification) for non-emulatable functionality.
+Everything else — versions, polyfills, compatibility, migration via `@Deprecated` — the system does itself. From the developer we only need: remove symbols via `@Deprecated`, and ship non-emulatable functionality through a static release.

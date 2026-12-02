@@ -148,7 +148,7 @@ object RdmaPluginFileChecker : FirDeclarationChecker<FirFile>(MppCheckerKind.Com
             reporter.reportOn(
                 src,
                 FirErrors.UNSUPPORTED,
-                "Kernel symbol '$fqn' is not visible to this plugin (only internal kernel modules and your own user module are accessible)",
+                "Kernel symbol '$fqn' is not available in the kernel manifests for this compilation; add a Gradle dependency on its kernel module",
             )
         }
     }
