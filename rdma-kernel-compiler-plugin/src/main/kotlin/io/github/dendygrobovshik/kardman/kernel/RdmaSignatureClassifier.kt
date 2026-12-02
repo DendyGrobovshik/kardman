@@ -48,7 +48,7 @@ object RdmaSignatureClassifier {
             if (!decl.isRdma) continue
             val newSig = decl.signature ?: continue
             val oldSig = oldSignatures.signatures[decl.fqn]
-            if (decl.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION || decl.kind == RdmaSymbolKind.CLASS_METHOD) {
+            if (decl.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION || decl.kind == RdmaSymbolKind.CLASS_METHOD || decl.kind == RdmaSymbolKind.CLASS_PROPERTY) {
                 val oldResult = oldSignatures.returnTypes[decl.fqn]
                 val result = decl.returnType
                 when {

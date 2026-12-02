@@ -56,6 +56,16 @@ void destroyIfUnheld(int64_t id) {
 
 } // namespace
 
+int64_t rdmaBlockRegisterRetained(std::shared_ptr<jsi::Function> fn) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto id = g_nextId++;
+    Entry entry;
+    entry.fn = std::move(fn);
+    entry.holders = 1;
+    g_blocks.emplace(id, std::move(entry));
+    return id;
+}
+
 int64_t rdmaBlockRegisterPlugin(jsi::Runtime& rt, const jsi::Function& fn, const std::string& pluginId) {
     // A function registered before keeps its id while the block is alive.
     jsi::Value known = fn.getProperty(rt, kIdProp);

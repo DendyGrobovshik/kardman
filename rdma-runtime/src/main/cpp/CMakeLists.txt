@@ -23,6 +23,7 @@ add_library(rdma_runtime SHARED
         RdmaCompose.cpp
         common/RdmaRendezvous.cpp
         common/RdmaProxyCore.cpp
+        common/RdmaClassObjects.cpp
         common/RdmaBlocks.cpp
         common/RdmaComponents.cpp
         common/RdmaTrace.cpp

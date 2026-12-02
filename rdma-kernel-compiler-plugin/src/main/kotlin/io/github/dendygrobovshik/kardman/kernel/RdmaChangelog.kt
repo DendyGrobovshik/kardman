@@ -154,11 +154,13 @@ object RdmaChangelog {
         val changes = mutableListOf<ChangelogChange>()
         for (fqn in dirty.added.sorted()) {
             val d = declByFqn[fqn]
-            changes += ChangelogChange(fqn, ChangelogChangeKind.ADD, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind)
+            changes += ChangelogChange(fqn, ChangelogChangeKind.ADD, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind,
+                nativeClassReplacement = d?.classPolyfill?.api?.nativeReplacement == true)
         }
         for (fqn in dirty.changed.sorted()) {
             val d = declByFqn[fqn]
-            changes += ChangelogChange(fqn, ChangelogChangeKind.MODIFY, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind)
+            changes += ChangelogChange(fqn, ChangelogChangeKind.MODIFY, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind,
+                nativeClassReplacement = d?.classPolyfill?.api?.nativeReplacement == true)
         }
         for (fqn in dirty.removed.sorted()) changes += ChangelogChange(fqn, ChangelogChangeKind.REMOVE, null)
         return changes
@@ -200,10 +202,10 @@ object RdmaChangelog {
      * changelog. Used by the removal gate to tell a public `@RDMA` boundary symbol from a private
      * helper or a class member.
      */
-    fun lastKnown(changelog: Changelog, module: String): Map<String, ChangelogChange> {
+    fun lastKnown(changelog: Changelog, module: String, version: Int = Int.MAX_VALUE): Map<String, ChangelogChange> {
         val result = mutableMapOf<String, ChangelogChange>()
         for (entry in changelog.entries) {
-            if (entry.module != module) continue
+            if (entry.module != module || entry.version > version) continue
             for (change in entry.changes) {
                 when (change.kind) {
                     ChangelogChangeKind.ADD, ChangelogChangeKind.MODIFY -> result[change.fqn] = change

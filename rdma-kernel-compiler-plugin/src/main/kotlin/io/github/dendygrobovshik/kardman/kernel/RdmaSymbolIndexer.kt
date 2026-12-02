@@ -418,6 +418,8 @@ object RdmaSymbolIndexer {
                     emulatable = nativeRefs(decl).isEmpty(),
                     nativeRefs = nativeRefs(decl),
                     valueType = propertyValueType(decl),
+                    signature = if (enclosingRdma && (decl.visibility == DescriptorVisibilities.PUBLIC || decl.visibility == DescriptorVisibilities.INTERNAL)) emptyList() else null,
+                    returnType = if (enclosingRdma && (decl.visibility == DescriptorVisibilities.PUBLIC || decl.visibility == DescriptorVisibilities.INTERNAL)) resultType(decl.getter?.returnType ?: checkNotNull(decl.backingField).type) else null,
                     hasField = decl.backingField != null,
                     runtimeLocal = decl.hasAnnotation(RUNTIME_LOCAL_ANNOTATION),
                 )
@@ -471,7 +473,7 @@ object RdmaSymbolIndexer {
 
             is IrSimpleFunction -> {
                 if (decl.isExternal) return
-                val exported = enclosingRdma && containerFqn == topLevelClass && decl.visibility == DescriptorVisibilities.PUBLIC
+                val exported = enclosingRdma && containerFqn == topLevelClass && (decl.visibility == DescriptorVisibilities.PUBLIC || decl.visibility == DescriptorVisibilities.INTERNAL)
                 val end = decl.endOffset
                 if (end < start) return
                 val fqn = "${containerFqn}.${decl.name.asString()}"
@@ -506,6 +508,8 @@ object RdmaSymbolIndexer {
                     emulatable = nativeRefs(decl).isEmpty(),
                     nativeRefs = nativeRefs(decl),
                     valueType = propertyValueType(decl),
+                    signature = if (enclosingRdma && (decl.visibility == DescriptorVisibilities.PUBLIC || decl.visibility == DescriptorVisibilities.INTERNAL)) emptyList() else null,
+                    returnType = if (enclosingRdma && (decl.visibility == DescriptorVisibilities.PUBLIC || decl.visibility == DescriptorVisibilities.INTERNAL)) resultType(decl.getter?.returnType ?: checkNotNull(decl.backingField).type) else null,
                     hasField = decl.backingField != null,
                     runtimeLocal = decl.hasAnnotation(RUNTIME_LOCAL_ANNOTATION),
                 )

@@ -114,7 +114,10 @@ object RdmaClassExtractor {
         return result
     }
 
-    fun extractClass(cls: IrClass, sourceText: String? = null): RdmaClassInfo {
+    fun extractClass(cls: IrClass, sourceText: String? = null): RdmaClassInfo =
+        extractClassMembers(cls, sourceText, includeInternal = true)
+
+    private fun extractClassMembers(cls: IrClass, sourceText: String?, includeInternal: Boolean, visibility: org.jetbrains.kotlin.descriptors.DescriptorVisibility = DescriptorVisibilities.PUBLIC): RdmaClassInfo {
         val qualifiedName = cls.fqNameWhenAvailable?.asString() ?: cls.name.asString()
         val packageName = cls.fqNameWhenAvailable?.parent()?.asString() ?: ""
         val className = cls.name.asString()
@@ -126,7 +129,7 @@ object RdmaClassExtractor {
         }
 
         val methods = cls.functions
-            .filter { it.visibility == DescriptorVisibilities.PUBLIC }
+            .filter { it.visibility == visibility }
             .filter { it.correspondingPropertySymbol == null }
             .filter { fn ->
                 val n = fn.name.asString()
@@ -157,7 +160,7 @@ object RdmaClassExtractor {
             }
 
         val properties = cls.properties
-            .filter { it.visibility == DescriptorVisibilities.PUBLIC }
+            .filter { it.visibility == visibility }
             .filter { !it.name.asString().startsWith("__") }
             .filter { !it.name.asString().startsWith("$") }
             .map { prop ->
@@ -186,6 +189,15 @@ object RdmaClassExtractor {
             packageName, className, qualifiedName, constructors, methods, properties, extractStatics(cls),
             superClass = superClass,
             isOpen = isOpen,
+            nativeReplacement = cls.kind == ClassKind.CLASS && !cls.isData && !cls.isValue &&
+                cls.declarations.filterIsInstance<org.jetbrains.kotlin.ir.declarations.IrConstructor>().size == 1 &&
+                cls.declarations.none { it is IrClass } &&
+                cls.superTypes.all { it.classFqName?.asString() == "kotlin.Any" } &&
+                cls.functions.none { !it.isFakeOverride && it.visibility in setOf(DescriptorVisibilities.PUBLIC, DescriptorVisibilities.INTERNAL) &&
+                    (it.isInline || it.name.asString() in setOf("equals", "hashCode", "toString")) } &&
+                cls.properties.none { it.hasAnnotation(FqName("kotlin.jvm.JvmField")) || it.backingField?.hasAnnotation(FqName("kotlin.jvm.JvmField")) == true },
+            internalMethods = if (includeInternal) extractClassMembers(cls, sourceText, false, DescriptorVisibilities.INTERNAL).methods else emptyList(),
+            internalProperties = if (includeInternal) extractClassMembers(cls, sourceText, false, DescriptorVisibilities.INTERNAL).properties else emptyList(),
         )
     }
 

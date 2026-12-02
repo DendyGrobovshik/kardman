@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "RdmaClassObjects.h"
 #include "RdmaCompose.h"
 #include "RdmaComposerProxy.h"
 #include "RdmaRuntime.h"
@@ -378,6 +379,7 @@ static jobject boxStateValue(JNIEnv* env, jsi::Runtime& rt, const jsi::Value& v,
             auto ns = std::dynamic_pointer_cast<RdmaObjectNativeState>(o.getNativeState(rt));
             if (ns) return env->NewLocalRef(ns->getObject());
         }
+        return static_cast<jobject>(rdmaMaterializeClass(rt, v, d.fqn));
     }
     throwTypeError(rt, "value does not fit the state type " + d.serialize());
 }
@@ -1519,7 +1521,7 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext jvm) {
             std::string fqn = args[0].getString(r).utf8(r);
             int64_t id = 0;
             if (!args[1].isNull()) {
-                id = rdmaBlockRegisterExplicit(std::make_shared<jsi::Function>(args[1].asObject(r).asFunction(r)), "hotfix");
+                id = rdmaBlockRegisterExplicit(std::make_shared<jsi::Function>(rdmaPrepareSlotFunction(r, fqn, args[1].asObject(r).asFunction(r))), "hotfix");
                 rdmaBlockRetain(id);
             }
             int64_t previous = 0;

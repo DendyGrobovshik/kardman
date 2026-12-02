@@ -18,6 +18,7 @@ package io.github.dendygrobovshik.kardman.kernel
 import io.github.dendygrobovshik.kardman.types.MethodInfo
 import io.github.dendygrobovshik.kardman.types.ParameterInfo
 import io.github.dendygrobovshik.kardman.types.PropertyInfo
+import io.github.dendygrobovshik.kardman.types.RdmaClassAbi
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaEnumInfo
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
@@ -96,6 +97,29 @@ private fun <T : Any> T.handle(): COpaquePointer = StableRef.create(this).asCPoi
 private fun <T : Any> COpaquePointer.obj(): T = asStableRef<Any>().get() as T
 
 """)
+        for (info in classInfos.filter { it.nativeReplacement }) {
+            val shell = names.symbol("shell", info.qualifiedName)
+            val block = names.symbol("classBlock", info.qualifiedName)
+            val args = info.constructors.single().parameters.joinToString { parameter ->
+                when {
+                    parameter.nullable -> "null"
+                    parameter.type == "kotlin.String" -> "\"\""
+                    parameter.type == "kotlin.Boolean" -> "false"
+                    parameter.type == "kotlin.Float" -> "0f"
+                    parameter.type == "kotlin.Double" -> "0.0"
+                    else -> "0"
+                }
+            }
+            out.write("""
+fun $shell(id: Long): COpaquePointer? =
+    rdmaCaptureError(null) { $kernelPackage.rdma_classShell(id) { ${info.qualifiedName}($args) }.handle() }
+fun $block(handle: COpaquePointer): Long =
+    $kernelPackage.rdma_classBlock(handle.obj<Any>())
+
+""")
+            registered += shell
+            registered += block
+        }
         for (info in classInfos) {
             writeCtor(out, info, registered)
             for (method in info.methods) {

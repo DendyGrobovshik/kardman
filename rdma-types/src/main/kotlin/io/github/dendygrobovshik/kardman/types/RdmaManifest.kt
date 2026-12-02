@@ -30,6 +30,11 @@ data class RdmaClassInfo(
     val superClass: String? = null,
     /** True for an `open`/`abstract` class (its plugin stub is open too). */
     val isOpen: Boolean = false,
+    /** Native constructor/member forwarding is compiled into this class. */
+    val nativeReplacement: Boolean = false,
+    /** Members callable by other native classes in the same module. */
+    val internalMethods: List<MethodInfo> = emptyList(),
+    val internalProperties: List<PropertyInfo> = emptyList(),
 )
 
 /**

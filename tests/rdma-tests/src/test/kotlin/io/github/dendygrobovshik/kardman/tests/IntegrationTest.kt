@@ -83,7 +83,7 @@ class IntegrationTest {
         val cppFiles = generateCpp(classes)
 
         val personCpp = cppFiles["RdmaProxy_0.cpp"] ?: error("Person C++ not generated")
-        assertContains(personCpp, "std::static_pointer_cast<RdmaObjectNativeState>")
+        assertContains(personCpp, "rdmaJsToJniTyped(env, r, jvm, args[0], \"com.example.kernel.VeryOldVampier\")")
         assertContains(personCpp, "getNativeState")
         assertContains(personCpp, "getObject()")
         assertContains(personCpp, "arg_vampier")

@@ -19,6 +19,7 @@
 #include <string>
 #include "RdmaCAbiRegistry.h"
 #include "RdmaProxyCore.h"
+#include "RdmaClassObjects.h"
 #include "RdmaRendezvous.h"
 #include <functional>
 
@@ -305,6 +306,20 @@ public:
 
 private:
     void* handle_;
+};
+
+// Owns a temporary shell through a native argument call without attaching a
+// native reference back onto the JS instance (which would create a GC cycle).
+class RdmaClassArgumentCAbi {
+public:
+    RdmaClassArgumentCAbi(facebook::jsi::Runtime& rt, const facebook::jsi::Value& value, const std::string& fqn) {
+        if (value.isNull() || value.isUndefined()) return;
+        state_ = facebook::rdma::rdmaStateAs<RdmaObjectNativeStateCAbi>(rt, value, facebook::rdma::RdmaStateKind::Object);
+        if (!state_) state_ = std::make_shared<RdmaObjectNativeStateCAbi>(facebook::rdma::rdmaMaterializeClass(rt, value, fqn));
+    }
+    void* handle() const { return state_ ? state_->handle() : nullptr; }
+private:
+    std::shared_ptr<RdmaObjectNativeStateCAbi> state_;
 };
 
 // NativeState of a list proxy (kernel-created or adopted plugin list) over a Kotlin

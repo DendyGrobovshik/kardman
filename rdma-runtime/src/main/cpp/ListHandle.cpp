@@ -20,6 +20,7 @@
 // from `this`.
 
 #include "ListHandle.h"
+#include "RdmaClassObjects.h"
 #include "MapHandle.h"
 #include "RdmaCompose.h"
 #include "RdmaJniUtil.h"
@@ -429,7 +430,7 @@ jobject rdmaJsToJniTyped(JNIEnv* env, jsi::Runtime& rt, JavaVM* jvm, const jsi::
     if (v.isObject()) {
         auto st = rdmaStateAs<RdmaObjectNativeState>(rt, v, RdmaStateKind::Object);
         if (st) return env->NewLocalRef(st->getObject());
-        return nullptr;
+        return static_cast<jobject>(rdmaMaterializeClass(rt, v, fqn));
     }
     // Unknown leaves keep the runtime-dispatch boxer (pre-descriptor behavior, e.g.
     // callback-id lists) — the same fallback as the C ABI backend.

@@ -39,6 +39,7 @@ fun main() {
     }
     registerComponent("modifiers") { ModifiersDemo() }
     registerComponent("keys") { KeysDemo() }
+    registerComponent("class-replacement") { ClassReplacementProbe() }
     runServicesDemo()
 }
 

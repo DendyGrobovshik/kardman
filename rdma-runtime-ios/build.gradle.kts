@@ -61,6 +61,7 @@ kotlin {
             "ios/RdmaComposeCAbi.cpp",
             "ios/RdmaCollectionsCAbi.cpp",
             "common/RdmaProxyCore.cpp",
+            "common/RdmaClassObjects.cpp",
             "common/RdmaBlocks.cpp",
             "common/RdmaComponents.cpp",
             "common/RdmaTrace.cpp",

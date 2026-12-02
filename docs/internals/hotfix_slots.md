@@ -68,12 +68,29 @@ module's package by the kernel Gradle plugin (`RdmaSlots.kt`; the native actuals
 Slotted today: top-level `@RDMA` functions that are not `@Composable`, not `suspend` and
 have no function-typed parameter or result.
 
+## Class replacement
+
+`RdmaClassTransformer` gives eligible native classes a `<FQN>#new` constructor slot,
+a retained dispatcher id and a native holder. Once the class polyfill is loaded, a native
+constructor creates a shell and skips the native initializers. Public/internal methods
+and property accessors forward to the JS instance. Private helpers and all instance state
+remain in the replacement class in Hermes. A plugin-created JS instance acquires a shell
+when native code needs its declared Kotlin type; returning a shell unwraps its JS instance.
+No native reference is attached back onto the JS object.
+
+Class constructor slot installation wraps the JS factory to return a retained dispatcher
+id. The existing per-module F registry also clears/restores this slot when a cumulative F
+withdraws a class replacement or fails during installation. Existing instances are outside
+the activation contract of this change; load replacements before constructing them.
+See [the supported subset and compatibility rules](../design/compatibility.md#67-whole-class-dynamic-updates).
+
 ## Release gate
 
 So that no hotfix is partial, `RdmaSymbolIndexer` records a `hotfixBlocker` for every
-declaration that cannot be slotted yet (`suspend`, `@Composable`, function types, class
-members, properties). A dynamic release whose polyfills **modify** such a symbol is rejected
-with the symbol and the reason (`RdmaReleaseCli.checkHotfixable`); the change needs a static
+declaration that cannot be slotted yet (`suspend`, `@Composable`, function types,
+top-level properties). Class entries instead check whole-class bridge eligibility and
+availability in each target native H. A dynamic release whose polyfills **modify** such a symbol is rejected
+with the symbol and the reason (`RdmaReleaseCli.hotfixErrors`); the change needs a static
 release. **Added** symbols are not affected: older hosts have no native callers of them.
 The gate relaxes as coverage grows.
 
@@ -81,7 +98,7 @@ The gate relaxes as coverage grows.
 
 Slots for `suspend` functions (the reverse async path), for functions with function types
 (kernel → JS lambda marshalling), for widgets (a JS composable inside a kernel-driven
-composition), and class hotfixes (the whole class moves to JS, with native shells —
-[runtime_rework.md §6.5](../design/runtime_rework.md#65-class-hotfix--whole-class-moves-to-js-stage-4b-sketch)).
+composition), and class shapes beyond the initial whole-class subset —
+[runtime_rework.md §6.5](../design/runtime_rework.md#65-dynamic-class-updates--agreed-semantics).
 Each needs its own design; see the backlog
 ([runtime_rework.md §11](../design/runtime_rework.md#11-backlog)).

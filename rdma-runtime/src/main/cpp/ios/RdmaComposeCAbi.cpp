@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "RdmaClassObjects.h"
 #include "RdmaSignature.h"
 #include "RdmaComposeCAbi.h"
 #include "RdmaComposerProxy.h"
@@ -206,6 +207,7 @@ static void* boxStateValueCAbi(jsi::Runtime& rt, const jsi::Value& v, const Type
                 auto ns = std::dynamic_pointer_cast<RdmaObjectNativeStateCAbi>(o.getNativeState(rt));
                 if (ns && ns->handle()) return rdma_cloneHandle(ns->handle());
             }
+            return rdmaMaterializeClass(rt, v, d.fqn);
         }
         throwTypeErrorCAbi(rt, "value does not fit the state type " + d.serialize());
     }
@@ -793,6 +795,7 @@ void* jsiToHandle(jsi::Runtime& rt, const jsi::Value& v, const std::string& elem
         }
         if (void* h = rdmaListHandleOf(rt, v)) return rdma_cloneHandle(h);
         if (void* h = rdmaMapHandleOf(rt, v)) return rdma_cloneHandle(h);
+        return rdmaMaterializeClass(rt, v, fqn);
     }
     // Unknown leaves keep the runtime-dispatch boxer (pre-descriptor behavior,
     // e.g. callback-id lists) — the same fallback as the JNI `jsiToJobject`.
@@ -1210,7 +1213,7 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext ctx) {
             std::string fqn = args[0].getString(r).utf8(r);
             int64_t id = 0;
             if (!args[1].isNull()) {
-                id = rdmaBlockRegisterExplicit(std::make_shared<jsi::Function>(args[1].asObject(r).asFunction(r)), "hotfix");
+                id = rdmaBlockRegisterExplicit(std::make_shared<jsi::Function>(rdmaPrepareSlotFunction(r, fqn, args[1].asObject(r).asFunction(r))), "hotfix");
                 rdmaBlockRetain(id);
             }
             int64_t previous = install(fqn.c_str(), id);

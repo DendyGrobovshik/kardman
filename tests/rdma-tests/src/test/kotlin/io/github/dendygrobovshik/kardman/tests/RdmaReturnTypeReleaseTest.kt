@@ -103,6 +103,17 @@ class RdmaReturnTypeReleaseTest {
         assertEquals(previousChangelog, changelog.readText())
         assertEquals(previousSignatures, baseline.readText())
 
+        for (stock in listOf("String = \"changed\"", "Int? = null")) {
+            compileApi("42", "Int?", "String?", members = """fun label(): String? = "OK"; var stock: $stock; companion object { val count = 2 }""")
+            for (command in listOf("static-release", "dynamic-release", "hotfix-release")) {
+                val message = cli(1, command, manifest.path, versions.path, rejectedPlan.path)
+                assertContains(message, "shop.Catalog.stock: return type changed")
+                assertFalse(rejectedPlan.exists())
+                assertEquals(previousChangelog, changelog.readText())
+                assertEquals(previousSignatures, baseline.readText())
+            }
+        }
+
         compileApi("42", "Int?", "String?", members = "val stock: Int = 1")
         val removal = cli(1, "static-release", manifest.path, versions.path, rejectedPlan.path)
         assertContains(removal, "shop.Catalog: removed method label")

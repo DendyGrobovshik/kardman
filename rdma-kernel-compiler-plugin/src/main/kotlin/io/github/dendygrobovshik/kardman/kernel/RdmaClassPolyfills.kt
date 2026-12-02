@@ -17,6 +17,7 @@ package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
+import io.github.dendygrobovshik.kardman.types.RdmaClassAbi
 import io.github.dendygrobovshik.kardman.types.RdmaClassPolyfill
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaEnumInfo
@@ -44,14 +45,18 @@ internal object RdmaClassPolyfills {
         }
     }
 
+    fun canReplace(api: RdmaClassInfo): Boolean = blocker(api) == null
+
     private fun blocker(api: RdmaClassInfo): String? {
         if (api.isOpen || api.superClass != null) return "JS-backed subclass/vtable dispatch is unavailable"
         if (api.constructors.size != 1) return "a concrete class with one primary constructor is required"
-        if (api.methods.any { it.isSuspend }) return "JS-backed suspend methods require a native continuation bridge"
-        val parameters = api.constructors.single().parameters + api.methods.flatMap { it.parameters }
+        val methods = api.methods + api.internalMethods
+        val properties = api.properties + api.internalProperties
+        if (methods.any { it.isSuspend }) return "JS-backed suspend methods require a native continuation bridge"
+        val parameters = api.constructors.single().parameters + methods.flatMap { it.parameters }
         if (parameters.any { it.hasDefault && it.defaultValue == null }) return "the source for a parameter default is unavailable"
-        val wireTypes = parameters.map { it.type } + api.properties.map { it.type } +
-            api.statics.map { it.type } + api.methods.map { it.returnType }
+        val wireTypes = parameters.map { it.type } + properties.map { it.type } +
+            api.statics.map { it.type } + methods.map { it.returnType }
         val indirect = wireTypes.firstOrNull { it !in directTypes }
         return indirect?.let { "JS-backed members cannot marshal $it yet" }
     }
@@ -66,14 +71,21 @@ internal object RdmaClassPolyfills {
         }
         val api = requireNotNull(shape.api) { "Missing class API for $name" }
         appendLine("    global.$obj[\"${RdmaBridgeNames.factory(name)}\"] = ::`$name`")
+        if (api.nativeReplacement) {
+            appendLine("    run {")
+            appendLine("        val factory = global.$obj[\"${RdmaBridgeNames.factory(name)}\"]")
+            appendLine("        global.RDMA.installSlot(\"${RdmaClassAbi.constructorSlot(api.qualifiedName)}\", factory)")
+            appendLine("    }")
+        }
         for (property in api.statics) {
             val key = RdmaBridgeNames.staticMember(name, property.name)
             appendLine("    global.$obj[\"$key\"] = { `$name`.`${property.name}` }")
         }
         appendLine("    run {")
         appendLine("        val proto = `$name`::class.js.asDynamic().prototype")
+        appendLine("        proto[\"${RdmaClassAbi.TYPE_PROPERTY}\"] = \"${api.qualifiedName}\"")
         val self = "js(\"this\").unsafeCast<`$name`>()"
-        for (property in api.properties) {
+        for (property in api.properties + api.internalProperties) {
             val getter = RdmaBridgeNames.getter(property.name)
             appendLine("        proto[\"$getter\"] = fun(): dynamic = $self.`${property.name}`")
             if (property.isMutable) {
@@ -81,7 +93,7 @@ internal object RdmaClassPolyfills {
                 appendLine("        proto[\"$setter\"] = fun(value: dynamic) { $self.`${property.name}` = value }")
             }
         }
-        for (method in api.methods.filterNot { it.name in anyMethods }) {
+        for (method in (api.methods + api.internalMethods).filterNot { it.name in anyMethods }) {
             val key = RdmaBridgeNames.function(method.name)
             val names = method.parameters.map { it.name }
             var prefix = "_rdmaArg"

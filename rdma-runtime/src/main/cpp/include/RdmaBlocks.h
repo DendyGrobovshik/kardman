@@ -51,6 +51,9 @@ int64_t rdmaBlockRegisterPlugin(jsi::Runtime& rt, const jsi::Function& fn, const
 // Registers a runtime-internal block (JS thread) that is erased explicitly by its owner.
 int64_t rdmaBlockRegisterExplicit(std::shared_ptr<jsi::Function> fn, const std::string& pluginId = "");
 
+// Registers one owned retain for transfer to a native class holder.
+int64_t rdmaBlockRegisterRetained(std::shared_ptr<jsi::Function> fn);
+
 // The block function (JS thread), or null when unknown/freed.
 std::shared_ptr<jsi::Function> rdmaBlockGet(int64_t id);
 

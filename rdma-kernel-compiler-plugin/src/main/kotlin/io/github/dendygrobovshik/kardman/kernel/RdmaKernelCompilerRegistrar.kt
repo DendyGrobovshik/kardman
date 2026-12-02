@@ -140,7 +140,7 @@ class RdmaKernelGenerationExtension(
         }
 
         val classes = RdmaClassExtractor.extractWithClasses(moduleFragment)
-        val classInfos = classes.map { it.info }
+        val classInfos = classes.map { it.info.copy(nativeReplacement = it.info.nativeReplacement && RdmaClassPolyfills.canReplace(it.info)) }
         val rdmaClassFqns = classInfos.map { it.qualifiedName }.toSet()
 
         val enums = RdmaClassExtractor.extractEnums(moduleFragment)
@@ -230,6 +230,12 @@ class RdmaKernelGenerationExtension(
             }
         }
 
+        if (!isCapi) kotlinOutputDir?.let { dir ->
+            RdmaClassBridgeGenerator(pkg, modId) { fileName, _ ->
+                File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
+            }.generate(classInfos)
+        }
+
         // IR pass: fill in the C ABI widget entry stub bodies. Runs after the compose
         // compiler has lowered the @Composable widgets to (args..., $composer, $changed).
         if (isCapi) {
@@ -294,6 +300,13 @@ class RdmaKernelGenerationExtension(
         val transformer = RdmaVtableTransformer(pluginContext, pkg, isCapi)
         for (entry in classes) {
             transformer.transform(entry.cls, entry.info)
+        }
+
+        val classTransformer = RdmaClassTransformer(pluginContext, pkg)
+        for (entry in classes) {
+            if (classInfos.single { it.qualifiedName == entry.info.qualifiedName }.nativeReplacement) {
+                classTransformer.transform(entry.cls, entry.info)
+            }
         }
 
         // Hotfix dispatch slots for top-level @RDMA functions (docs/design/runtime_rework.md §6).

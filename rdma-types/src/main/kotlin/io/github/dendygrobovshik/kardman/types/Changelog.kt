@@ -49,6 +49,8 @@ data class ChangelogChange(
     val deprecated: Boolean = false,
     val isRdma: Boolean = false,
     val symbolKind: RdmaSymbolKind? = null,
+    /** A native build of this declaration contains whole-class forwarding. */
+    val nativeClassReplacement: Boolean = false,
 )
 
 /** The kind of release that wrote a changelog entry. */

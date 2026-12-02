@@ -17,6 +17,7 @@ package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaAnalysis
 import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
+import io.github.dendygrobovshik.kardman.types.RdmaClassAbi
 import io.github.dendygrobovshik.kardman.types.RdmaClassPolyfill
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaPolyfill
@@ -215,7 +216,12 @@ object RdmaPolyfillMaterializer {
                             export.classShape.api?.statics.orEmpty().map { RdmaBridgeNames.staticMember(name, it.name) }
                         else -> listOf(RdmaBridgeNames.function(name))
                     }
-                    keys.map { Triple(obj, it, export.target.takeIf { export.slot }) }
+                    keys.map { key ->
+                        val slot = if (export.classShape?.api?.nativeReplacement == true &&
+                            key == RdmaBridgeNames.factory(name)) RdmaClassAbi.constructorSlot(export.target)
+                        else export.target.takeIf { export.slot }
+                        Triple(obj, key, slot)
+                    }
                 }
                 val token = RdmaContentHasher.sha256(files.joinToString("\u0000") { it.content })
                 forwardMain(forwardModule, token, members, installers)

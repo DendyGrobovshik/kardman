@@ -79,16 +79,16 @@ object RdmaRemovalPolicy {
         val missing = previous.bridgeMembers() - current.bridgeMembers()
         return missing.sorted().map { member ->
             "${previous.qualifiedName}: removed $member from a retained @RDMA class. " +
-                "Keep a compatible deprecated member for existing plugins."
+                "Keep a compatible deprecated member for existing plugins and native callers."
         }
     }
 
     private fun RdmaClassInfo.bridgeMembers(): Set<String> = buildSet {
-        methods.forEach {
+        (methods + internalMethods).forEach {
             val kind = if (it.isSuspend) "suspend method" else "method"
             add("$kind ${it.name}")
         }
-        properties.forEach {
+        (properties + internalProperties).forEach {
             add("getter for ${it.name}")
             if (it.isMutable) add("setter for ${it.name}")
         }

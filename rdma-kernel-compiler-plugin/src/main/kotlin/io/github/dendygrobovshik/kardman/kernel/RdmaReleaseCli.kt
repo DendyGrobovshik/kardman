@@ -193,6 +193,7 @@ object RdmaReleaseCli {
             // A previous F may still be installed even when the latest source equals native.
             if (result.isEmpty && groupHosts.none { it.toString() in publishedForward }) return@mapNotNull null
             val groupProblems = hotfixErrors(analysis, dirty, result) +
+                nativeClassBridgeErrors(pending, analysis, dirty, result, groupHosts) +
                 nonEmulatableErrors(analysis, result) +
                 RdmaStateSplit.detect(analysis, dirty, result).map { it.message() }
             Group(groupHosts, dirty, result, groupProblems)
@@ -587,11 +588,29 @@ object RdmaReleaseCli {
         return result.entries.filter { it !in dirty.added }.sorted().mapNotNull { fqn ->
             val decl = byFqn[fqn] ?: return@mapNotNull null
             val reason = when (decl.kind) {
-                RdmaSymbolKind.CLASS -> "class members are not hotfixable yet"
+                RdmaSymbolKind.CLASS -> {
+                    val api = decl.classPolyfill?.api
+                    if (api != null && api.nativeReplacement && RdmaClassPolyfills.canReplace(api)) null
+                    else "this class has no native replacement bridge"
+                }
                 RdmaSymbolKind.TOP_LEVEL_PROPERTY -> "top-level properties are not hotfixable yet"
                 else -> decl.hotfixBlocker
             } ?: return@mapNotNull null
             "$fqn changed, but $reason: some call sites would keep running the old version"
+        }
+    }
+
+    /** Current JS eligibility cannot supply a constructor bridge missing from an older host. */
+    private fun nativeClassBridgeErrors(
+        changelog: Changelog, analysis: RdmaAnalysis, dirty: RdmaDirtySet,
+        result: PolyfillResult, hosts: List<Int>,
+    ): List<String> {
+        val classes = analysis.declarations.filter { it.kind == RdmaSymbolKind.CLASS && it.fqn in result.entries && it.fqn !in dirty.added }
+        return classes.mapNotNull { declaration ->
+            val missing = hosts.filter { host ->
+                RdmaChangelog.lastKnown(changelog, analysis.moduleId, host)[declaration.fqn]?.nativeClassReplacement != true
+            }
+            if (missing.isEmpty()) null else "${declaration.fqn}: native class replacement bridge is absent on hosts ${missing.joinToString()}"
         }
     }
 

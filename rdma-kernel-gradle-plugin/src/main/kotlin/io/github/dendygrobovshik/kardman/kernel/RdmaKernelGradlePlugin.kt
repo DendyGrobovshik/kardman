@@ -124,6 +124,48 @@ internal fun rdmaSlotInvoke(cell: RdmaSlotCell, args: Array<Any?>): Any? =
 
 internal fun rdmaSlotHandled(result: Any?): Boolean = result !== RdmaSlotFallthrough
 
+/** Native representation of a class whose state can be owned by Hermes. */
+interface RdmaNativeShell {
+    fun rdmaClassBlockId(): Long
+}
+
+/** Used by generated native marshalling to create a shell without running user initialization. */
+fun <T> rdma_classShell(id: Long, create: () -> T): T {
+    val previous = rdmaClassShellOverride()
+    rdmaSetClassShellOverride(id)
+    return try { create() } finally { rdmaSetClassShellOverride(previous) }
+}
+
+fun rdma_classBlock(instance: Any): Long = (instance as RdmaNativeShell).rdmaClassBlockId()
+
+internal expect fun rdmaClassShellOverride(): Long
+internal expect fun rdmaSetClassShellOverride(id: Long)
+
+internal class RdmaClassState(val id: Long) {
+    val holder: Any = rdmaClassAdopt(id)
+}
+
+internal fun rdmaClassConstruct(cell: RdmaSlotCell, args: Array<Any?>): RdmaClassState =
+    RdmaClassState((rdmaSlotInvoke(cell, args) as Double).toLong())
+
+internal fun rdmaClassCall(
+    id: Long, holder: Any, member: String, args: Array<Any?>, paramDescs: String, resultDesc: String,
+): Any? {
+    return try {
+        val result = rdmaSlotInvokeNative(id, Array<Any?>(args.size + 1) { if (it == 0) member else args[it - 1] },
+            if (paramDescs.isEmpty()) "kotlin.String" else "kotlin.String," + paramDescs,
+            resultDesc, RdmaSlotFallthrough)
+        check(result !== RdmaSlotFallthrough) { "Replacement class runtime is unavailable" }
+        result
+    } finally {
+        rdmaClassTouch(holder)
+    }
+}
+
+internal expect fun rdmaClassAdopt(id: Long): Any
+internal expect fun rdmaClassTouch(holder: Any)
+
+
 internal expect fun rdmaSlotRegister(cell: RdmaSlotCell, fqn: String)
 
 internal expect fun rdmaSlotInvokeNative(
@@ -136,6 +178,13 @@ internal expect fun rdmaSlotInvokeNative(
 """
 
 private fun slotsAndroidActualSource(kernelPackage: String) = """package $kernelPackage
+
+private val rdmaShellOverride = ThreadLocal.withInitial { 0L }
+internal actual fun rdmaClassShellOverride(): Long = rdmaShellOverride.get()
+internal actual fun rdmaSetClassShellOverride(id: Long) { rdmaShellOverride.set(id) }
+
+internal actual external fun rdmaClassAdopt(id: Long): Any
+internal actual external fun rdmaClassTouch(holder: Any)
 
 internal actual external fun rdmaSlotRegister(cell: RdmaSlotCell, fqn: String)
 
@@ -151,6 +200,21 @@ internal actual external fun rdmaSlotInvokeNative(
 private fun slotsIosActualSource(kernelPackage: String) = """package $kernelPackage
 
 import io.github.dendygrobovshik.kardman.runtime.RdmaSlots
+
+@kotlin.native.concurrent.ThreadLocal
+private var rdmaShellOverride = 0L
+internal actual fun rdmaClassShellOverride(): Long = rdmaShellOverride
+internal actual fun rdmaSetClassShellOverride(id: Long) { rdmaShellOverride = id }
+
+internal actual fun rdmaClassAdopt(id: Long): Any =
+    io.github.dendygrobovshik.kardman.runtime.RdmaBlockRef(id).also {
+        io.github.dendygrobovshik.kardman.runtime.RdmaComposeHost.nativeReleaseBlock(id)
+    }
+
+internal actual fun rdmaClassTouch(holder: Any) {
+    (holder as io.github.dendygrobovshik.kardman.runtime.RdmaBlockRef).touch()
+}
+
 
 internal actual fun rdmaSlotRegister(cell: RdmaSlotCell, fqn: String) {
     RdmaSlots.register(fqn) { blockId -> cell.blockId = blockId }

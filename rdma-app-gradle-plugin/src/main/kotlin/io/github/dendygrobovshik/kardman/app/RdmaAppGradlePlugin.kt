@@ -736,6 +736,19 @@ Java_${mp}_RdmaVtableKt_rdmaVtableDispatch(JNIEnv* env, jclass, jlong vtablePtr,
     return facebook::rdma::rdmaVtableInvokeJni(env, vtablePtr, vtableId, args, paramDescs, resultDesc, fallthrough);
 }
 
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_${mp}_RdmaSlotsNativeKt_rdmaClassAdopt(JNIEnv* env, jclass, jlong id) {
+    auto holder = facebook::rdma::createRdmaFunction(env, 0, id);
+    facebook::rdma::rdmaBlockRelease(id);
+    return holder;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_${mp}_RdmaSlotsNativeKt_rdmaClassTouch(JNIEnv*, jclass, jobject) {
+    // Passing the holder through JNI keeps it reachable until after the call.
+}
+
 // Hotfix dispatch slots of this kernel module (docs/design/runtime_rework.md §6).
 extern "C" JNIEXPORT void JNICALL
 Java_${mp}_RdmaSlotsNativeKt_rdmaSlotRegister(JNIEnv* env, jclass, jobject cell, jstring fqn) {

@@ -16,6 +16,7 @@
 package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
+import io.github.dendygrobovshik.kardman.types.RdmaClassAbi
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaParameterInfo
@@ -147,12 +148,17 @@ struct RdmaJniCache {
     jmethodID enumName = nullptr;
     jmethodID enumOrdinal = nullptr;
 """)
+        if (infos.any { it.nativeReplacement }) out.write("    jclass classShellsClazz = nullptr;\n")
         for (info in infos) {
             out.write("""
     struct ${info.jniId}Cache {
         jclass clazz = nullptr;
         jmethodID constructor = nullptr;
 """)
+            if (info.nativeReplacement) {
+                out.write("        jfieldID classBlock = nullptr;\n")
+                out.write("        jmethodID shellFactory = nullptr;\n")
+            }
             if (info.statics.isNotEmpty()) {
                 out.write("        jclass companionClazz = nullptr;\n")
                 out.write("        jfieldID companionField = nullptr;\n")
@@ -247,6 +253,11 @@ void initJniCache(JNIEnv* env) {
     }
 """)
         }
+        val shells = infos.filter { it.nativeReplacement }.sortedBy { it.qualifiedName }
+        if (shells.isNotEmpty()) {
+            val facade = (jniWrapperPackage(kernelPackage, moduleId) + ".RdmaClassShells" + fileSuffix + "Kt").replace('.', '/')
+            out.write("    g_rdmaCache.classShellsClazz = (jclass)env->NewGlobalRef(env->FindClass(\"$facade\"));\n")
+        }
         for (info in infos) {
             val jniClassName = info.qualifiedName.replace('.', '/')
             val cacheVar = "${info.jniId}_cache"
@@ -264,6 +275,10 @@ void initJniCache(JNIEnv* env) {
         env->DeleteLocalRef(companionLocal);
         g_rdmaCache.$cacheVar.companionField = env->GetStaticFieldID(g_rdmaCache.$cacheVar.clazz, "Companion", "L$companionJni;");
 """)
+            }
+            if (info.nativeReplacement) {
+                out.write("        g_rdmaCache.$cacheVar.classBlock = env->GetFieldID(g_rdmaCache.$cacheVar.clazz, \"${RdmaClassAbi.BLOCK_FIELD}\", \"J\");\n")
+                out.write("        g_rdmaCache.$cacheVar.shellFactory = env->GetStaticMethodID(g_rdmaCache.classShellsClazz, \"shell${shells.indexOf(info)}\", \"(J)L$jniClassName;\");\n")
             }
             for (ctor in info.constructors) {
                 val paramSig = ctor.parameters.joinToString("") {
@@ -410,6 +425,7 @@ $nsClose} // namespace rdma
 #include "MapHandle.h"
 #include "RdmaCompose.h"
 #include <RdmaHostArgs.h>
+#include <RdmaClassObjects.h>
 """)
         // Include headers for @RDMA types used as parameters or return values
         val referencedRdmaTypes = mutableSetOf<RdmaClassInfo>()
@@ -541,7 +557,7 @@ static jsi::Value ${info.jniId}_${getterName}(jsi::Runtime& r, JavaVM* jvm, cons
                         val enumName = jniId(prop.type)
                         "std::string cpp_val = args[0].isNull() ? \"\" : args[0].getString(r).utf8(r); jstring jstr = env->NewStringUTF(cpp_val.c_str()); jobject entry = env->CallStaticObjectMethod(g_rdmaCache.enum_${enumName}_clazz, g_rdmaCache.enum_${enumName}_valueOf, jstr); env->DeleteLocalRef(jstr); checkAndThrowJs(env, r); env->CallVoidMethod(state->getObject(), g_rdmaCache.${cacheVar}.setter_${prop.name}, entry);"
                     }
-                    else -> ""
+                    else -> "jobject arg = rdmaJsToJniTyped(env, r, jvm, args[0], \"${prop.type}\"); env->CallVoidMethod(state->getObject(), g_rdmaCache.${cacheVar}.setter_${prop.name}, arg);"
                 }
                 out.write("""
 static jsi::Value ${info.jniId}_${setterName}(jsi::Runtime& r, JavaVM* jvm, const jsi::Value& thisVal, const jsi::Value* argv, size_t count) {
@@ -645,23 +661,11 @@ static jsi::Value ${info.jniId}_method_${RdmaBridgeNames.function(method.name)}(
                     out.write("    }\n")
                     if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
                 } else if (isObjectRef(param.type)) {
-                    if (param.nullable) {
-                        out.write("    jobject arg_${param.name} = nullptr;\n")
-                        out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull()) {\n")
-                        out.write("        auto argObj_${param.name} = args[$idx].asObject(r);\n")
-                        out.write("        auto argState_${param.name} = std::static_pointer_cast<RdmaObjectNativeState>(argObj_${param.name}.getNativeState(r));\n")
-                        out.write("        arg_${param.name} = argState_${param.name}->getObject();\n")
-                        out.write("    }\n")
-                        if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
-                    } else {
-                        out.write("    jobject arg_${param.name} = nullptr;\n")
-                        out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull()) {\n")
-                        out.write("        auto argObj_${param.name} = args[$idx].asObject(r);\n")
-                        out.write("        auto argState_${param.name} = std::static_pointer_cast<RdmaObjectNativeState>(argObj_${param.name}.getNativeState(r));\n")
-                        out.write("        arg_${param.name} = argState_${param.name}->getObject();\n")
-                        out.write("    }\n")
-                        if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
-                    }
+                    out.write("    jobject arg_${param.name} = nullptr;\n")
+                    out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull()) {\n")
+                    out.write("        arg_${param.name} = rdmaJsToJniTyped(env, r, jvm, args[$idx], \"${param.type}\");\n")
+                    out.write("    }\n")
+                    if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
                 }
             }
             for (param in method.parameters) {
@@ -896,23 +900,11 @@ void register${info.jniId}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
                     out.write("    }\n")
                     if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
                 } else if (isObjectRef(param.type)) {
-                    if (param.nullable) {
-                        out.write("    jobject arg_${param.name} = nullptr;\n")
-                        out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull() && args[$idx].isObject() && args[$idx].asObject(rt).hasNativeState(rt)) {\n")
-                        out.write("        auto argObj_${param.name} = args[$idx].asObject(rt);\n")
-                        out.write("        auto argState_${param.name} = std::static_pointer_cast<RdmaObjectNativeState>(argObj_${param.name}.getNativeState(rt));\n")
-                        out.write("        if (argState_${param.name}) arg_${param.name} = argState_${param.name}->getObject();\n")
-                        out.write("    }\n")
-                        if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
-                    } else {
-                        out.write("    jobject arg_${param.name} = nullptr;\n")
-                        out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull()) {\n")
-                        out.write("        auto argObj_${param.name} = args[$idx].asObject(rt);\n")
-                        out.write("        auto argState_${param.name} = std::static_pointer_cast<RdmaObjectNativeState>(argObj_${param.name}.getNativeState(rt));\n")
-                        out.write("        arg_${param.name} = argState_${param.name}->getObject();\n")
-                        out.write("    }\n")
-                        if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
-                    }
+                    out.write("    jobject arg_${param.name} = nullptr;\n")
+                    out.write("    if (${if (guarded) "count > $idx && !args[$idx].isUndefined() && " else ""}!args[$idx].isNull()) {\n")
+                    out.write("        arg_${param.name} = rdmaJsToJniTyped(env, rt, jvm, args[$idx], \"${param.type}\");\n")
+                    out.write("    }\n")
+                    if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
                 }
                 idx++
             }
@@ -954,7 +946,18 @@ void register${info.jniId}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
         out.write("    return create${info.jniId}Wrapper(rt, jvm, globalObj);\n}\n\n")
 
         // Wrapper: creates JSI object around existing jobject (for @RDMA return values)
+        val unwrap = if (info.nativeReplacement) """
+    JNIEnv* env = nullptr;
+    jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
+    const auto block = env->GetLongField(globalObj, g_rdmaCache.${info.jniId}_cache.classBlock);
+    if (block) {
+        auto instance = rdmaUnwrapClass(rt, block);
+        env->DeleteGlobalRef(globalObj);
+        return instance;
+    }
+""" else ""
         out.write("""jsi::Object create${info.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj) {
+$unwrap
     auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.jniId}Proto));
     jsObj.setNativeState(rt, std::make_shared<${info.jniId}NativeState>(jvm, globalObj));
     return jsObj;
@@ -1009,6 +1012,7 @@ $nsClose} // namespace rdma
 #include "MapHandle.h"
 #include "RdmaCompose.h"
 #include <RdmaHostArgs.h>
+#include <RdmaClassObjects.h>
 #include "RdmaWidgetBridge$fileSuffix.h"
 """)
         for (info in infos) {
@@ -1059,6 +1063,18 @@ void installUserBridge(jsi::Runtime& rt, JavaVM* jvm, jsi::Object& rdma) {
         for (info in infos) {
             cpp.write("    register${info.jniId}Bridge(rt, jvm);\n")
         }
+        for (info in infos.filter { it.nativeReplacement }) {
+            cpp.write("""
+    rdmaRegisterClassShell("${info.qualifiedName}", [jvm](jsi::Runtime& r, int64_t block) -> void* {
+        JNIEnv* env = nullptr;
+        jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
+        auto shell = env->CallStaticObjectMethod(g_rdmaCache.classShellsClazz, g_rdmaCache.${info.jniId}_cache.shellFactory, (jlong)block);
+        checkAndThrowJs(env, r);
+        return shell;
+    });
+""")
+        }
+
         for (info in infos) {
             val createFnName = RdmaBridgeNames.factory(info.className)
             val paramCount = info.constructors.firstOrNull()?.parameters?.size ?: 0
@@ -1403,27 +1419,10 @@ static jsi::Value rdma_suspend_method_${cls.jniId}_${m.name}(jsi::Runtime& r, Ja
                 "    }\n" +
                 maskLine()
         }
-        if (p.nullable) {
-            return "    jobject arg_${p.name} = nullptr;\n" +
-                "    if (${notUndef()}!args[$idx].isNull()) {\n" +
-                "        auto argObj = args[$idx].asObject(r);\n" +
-                "        auto argState = std::static_pointer_cast<RdmaObjectNativeState>(argObj.getNativeState(r));\n" +
-                "        arg_${p.name} = argState->getObject();\n" +
-                "    }\n" +
-                maskLine()
-        }
-        if (guarded) {
-            return "    jobject arg_${p.name} = nullptr;\n" +
-                "    if (!args[$idx].isUndefined() && !args[$idx].isNull()) {\n" +
-                "        auto argObj_${p.name} = args[$idx].asObject(r);\n" +
-                "        auto argState_${p.name} = std::static_pointer_cast<RdmaObjectNativeState>(argObj_${p.name}.getNativeState(r));\n" +
-                "        arg_${p.name} = argState_${p.name}->getObject();\n" +
-                "    }\n" +
-                "    if (args[$idx].isUndefined()) mask |= (1 << $maskBit);\n"
-        }
-        return "    auto argObj_${p.name} = args[$idx].asObject(r);\n" +
-            "    auto argState_${p.name} = std::static_pointer_cast<RdmaObjectNativeState>(argObj_${p.name}.getNativeState(r));\n" +
-            "    jobject arg_${p.name} = argState_${p.name}->getObject();\n"
+        return "    jobject arg_${p.name} = nullptr;\n" +
+            "    if (${notUndef()}!args[$idx].isNull()) {\n" +
+            "        arg_${p.name} = rdmaJsToJniTyped(env, r, jvm, args[$idx], \"${p.type}\");\n" +
+            "    }\n" + maskLine()
     }
 
     private fun callArgMethodParam(p: ParameterInfo): String = when (p.type) {
@@ -1635,11 +1634,7 @@ $body}
                         maskLine()
                 } else {
                     "    jobject arg_${p.name} = nullptr;\n" +
-                        "    if (${notUndef()}!args[$i].isNull()) {\n" +
-                        "        auto argObj_${p.name} = args[$i].asObject(r);\n" +
-                        "        auto argState_${p.name} = std::static_pointer_cast<RdmaObjectNativeState>(argObj_${p.name}.getNativeState(r));\n" +
-                        "        arg_${p.name} = argState_${p.name}->getObject();\n" +
-                        "    }\n" +
+                        "    if (${notUndef()}!args[$i].isNull()) arg_${p.name} = rdmaJsToJniTyped(env, r, jvm, args[$i], \"${typeName(p.type)}\");\n" +
                         maskLine()
                 }
             }

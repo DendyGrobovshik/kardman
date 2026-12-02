@@ -601,18 +601,10 @@ is typed exactly like plugin code. Polyfills for classes remain out of scope.
 
 ### 6.1 Scope
 
-Every callable of the `@RDMA` surface that can be hotfixed. Today that is **top-level
-`@RDMA` functions only**: the polyfill materializer registers only
-`TOP_LEVEL_FUNCTION` entries (`RdmaPolyfillMaterializer.registrationBlock`); a change
-inside a class marks the class node dirty, but nothing registers a JS implementation
-for its methods, so class members cannot be hotfixed at all yet.
-
-**Decision needed (D3):** stage 4 covers top-level functions; hotfixing class members
-(methods, custom accessors; constructors) needs class-member polyfills first and is a
-separate follow-up. With stage 1 prototypes it has a natural shape — replace the
-method on the class prototype for JS callers, fill the method's slot for native
-callers — but a method body that touches private state is not emulatable, which needs
-its own design.
+Top-level non-suspend, non-composable `@RDMA` functions without function-typed
+parameters/results have native dispatch slots. Final scalar-API classes additionally
+support whole-class replacement (§6.5), including construction and public/internal
+member accesses from native callers. Class methods are not replaced independently.
 
 ### 6.2 Slots (implemented)
 
@@ -701,27 +693,72 @@ use of the runtime when that is not the Hermes thread. It is routed exactly like
 slot. Its error semantics stay as today (a JS exception or a timeout is logged and the
 native method body runs) — see the open question in §6.7.
 
-### 6.5 Class hotfix — whole class moves to JS (stage 4b, sketch)
+### 6.5 Dynamic class updates — agreed semantics
 
-Method-level granularity is deferred. Instead, when any member of an `@RDMA` class
-changes, the **whole class** (with its private closure) moves to JS:
+**Implemented for a restricted class shape (2026-12-02).** An entire `@RDMA` class is
+the unit of replacement. A changed member or required helper brings the full replacement
+class and its internal implementation closure into the polyfill. Its instance state,
+including private fields, lives in Hermes together with its implementation. Emulatability
+and compatibility with the released API remain release requirements.
 
-- The polyfill contains the full class and registers it: `RDMA.create<Class>` and the
-  class prototype for JS callers are replaced, so plugin code creates and uses a pure JS
-  object (no crossing at all).
-- Every member of the native class (constructors, methods, accessors) gets a slot.
-  A native caller that constructs the class gets a native **shell** object holding a
-  reference to its JS twin; every member of the shell forwards through its slot to the
-  twin (threading as in §6.4). The state lives only in the JS twin.
-- A JS instance passed to native is wrapped in a shell the same way; a shell passed back
-  to JS unwraps to its twin, so identity is preserved in both directions.
-- Instances created before the class hotfix is registered keep the native
-  implementation (their state is native and cannot be migrated). Hotfix bundles are
-  loaded before plugin content at startup, so this only concerns a hotfix delivered
-  while the app is running.
+`@RDMA` on the class defines the runtime boundary. Individual members do not require
+explicit `@RDMA` annotations under this direction. Calls within the replacement class
+execute in Hermes. Every external constructor call, method call and property access
+must reach the selected implementation, including calls from unchanged native code.
+External access includes Kotlin `internal` members used by other classes in the same
+module. Their aliases are included in class polyfills and their native accessors forward
+as well; internal members are not added to plugin stubs.
 
-Needs its own detailed design (shell lifetime via the stage 2 holder model, equality and
-hashing, `open` classes and vtables) before implementation.
+`RdmaClassTransformer` inserts a class constructor slot (`<FQN>#new`), a block id
+and a holder into the native class. With no class replacement, construction and member
+bodies retain their native behavior. With a replacement, construction calls the JS
+factory and skips the original initializers. Native methods/accessors dispatch to that
+instance using stable bridge aliases. A JS-created instance crossing to native acquires
+a typed shell with the same forwarding behavior; converting it back unwraps its JS state.
+The temporary shell-construction override is thread-local and restored in `finally`.
+
+The dispatcher retains the JS object through the existing block-holder lifetime model.
+The shell retains the block; JS does not retain the shell. JNI uses its `RdmaFunction0`
+holder and Kotlin/Native uses `RdmaBlockRef`. Native calls keep that holder alive through
+the invocation. Calls use the same Hermes/UI/background routing as top-level slots,
+and a missing dispatcher fails without executing the old instance body.
+
+The initial subset and release requirements are listed in
+[compatibility.md §6.7](compatibility.md#67-whole-class-dynamic-updates). Inheritance,
+custom equality/hash behavior, externally inlined bodies, companion state and richer
+public member types are not enabled for native class replacement.
+
+**Activation is open.** Updating without restarting the application process is desired.
+The activation contract must specify what happens to existing instances, native services,
+background work and retained references. Selecting an activation mechanism and the
+treatment of existing instances requires a separate decision. Recreating Hermes alone
+does not reset the native state. Migrating live instance state between class versions is
+excluded (2026-12-02). See
+[compatibility.md §8.5](compatibility.md#85-update-points).
+
+**Session ownership agreed (2026-12-02).** All user-kernel state belongs to the session,
+including native Kotlin objects, companions and top-level variables. The session-restart
+design must cover compiler-managed initialization of that state as well as UI disposal,
+background work, callback registries, slot targets and Hermes-owned values. A session
+restart occurs within the host application process. The embedding application owns the
+lifetime of its services and releases references into the ended Kardman session.
+
+The release gate permits supported class changes only where the historical native
+class has the replacement bridge. It rejects unsupported shapes or hosts without that
+bridge. Tests retain unchanged native callers and a plugin built against the original
+class, then load a dynamic release containing a changed method and new private field.
+The stand component `bob:services/class-replacement` checks construction from both
+runtimes, public/internal accesses, UI/background calls, a JS → native → JS round trip
+and that only the new initializer runs. Its class lives in a file without top-level
+functions, covering Kotlin/Native's class-slot initialization path.
+
+Reproduce with `bash tests/rdma-integration-tests/e2e/prepare-class-replacement.sh both /tmp/kardman-class-test`
+(using a fresh directory and locally published artifacts), then
+`python3 tests/rdma-integration-tests/e2e/class-replacement.py ios /tmp/kardman-class-test` or
+`ANDROID_SERIAL=emulator-5554 python3 tests/rdma-integration-tests/e2e/class-replacement.py android /tmp/kardman-class-test`.
+The Android runner resets the dedicated stand test app's data. The iOS runner creates
+and removes a temporary simulator. The V1 host/plugin binaries are saved before compiling
+the V2 release. The preparation script restores the fixture source even on failure.
 
 ### 6.6 Documents
 
@@ -767,7 +804,8 @@ against the stubs) is designed and done afterwards (§11).
 A dynamic release ships changed symbols as F polyfills. Per §2.7 a symbol may be
 hotfixed only if every call site can run the new version. The kernel indexer marks each
 declaration `hotfixable`: today that is a top-level `@RDMA` function that is not
-`suspend`, not `@Composable` and has no function-typed parameter or result. A dynamic
+`suspend`, not `@Composable` and has no function-typed parameter or result. Supported
+whole-class entries also pass when every target native H has the class bridge (§6.5). A dynamic
 release whose polyfill entries include a symbol that existed before (`modify` — directly
 changed or through its private closure) and is not hotfixable is rejected with a message
 naming the symbol and the reason; such a change needs a static release. Added symbols
@@ -915,7 +953,7 @@ once when its block was a remembered lambda (Android).
 | `StateFlow` / `Flow` across the bridge | Prototype kernel-owned and plugin-owned flows together. See [the pre-release plan](#12-pre-release-plan). |
 | Plugin subclassing redesign (paused, 2026-11-19) | Overrides compiled as real Kotlin functions with parameters (today: expression-body text without parameters), so native callers can pass arguments to an override (§6.7 step 3) |
 | Full hotfix coverage (§2.7): polyfills compiled against the stubs, then `suspend`, lambdas, widgets, properties/statics | Every kind of symbol runs its new version everywhere; each item gets a short design first. Today a `suspend`/lambda hotfix does not even reach JS callers (wrong call form) |
-| Class-member hotfix (stage 4b, §6.5) | Needs its own design: shells, identity, vtables |
+| Whole-class updates beyond the initial subset (§6.5) | Final scalar-API classes are implemented. Inheritance, custom equality, richer member types and activation with existing instances remain separate work |
 | Slots for `suspend` callables | Needs the reverse async path (JS result → suspended native caller); first in line after the above |
 | Slots for callables with function-typed parameters/results | Needs kernel → JS lambda marshalling |
 | Slots for widgets | Needs a JS composable inside a kernel-driven composition |

@@ -227,7 +227,7 @@ class CppGeneratorTest {
     }
 
     @Test
-    fun `cross-module RDMA param marshals via base state and return via wrapAny`() {
+    fun `cross-module RDMA param uses typed marshalling and return uses wrapAny`() {
         val info = RdmaClassInfo(
             packageName = "com.example.kernel.user.clive", className = "Widget",
             qualifiedName = "com.example.kernel.user.clive.Widget",
@@ -241,8 +241,8 @@ class CppGeneratorTest {
         val generated = generate(listOf(info))
         val cpp = generated["RdmaProxy_0.cpp"] ?: error("Not generated")
 
-        // Cross-module param is marshaled through the module-independent base state.
-        assertContains(cpp, "static_pointer_cast<RdmaObjectNativeState>")
+        // Cross-module parameters use the typed runtime bridge, which also accepts JS-owned classes.
+        assertContains(cpp, "rdmaJsToJniTyped(env, rt, jvm, args[0], \"com.example.kernel.internal.Color\")")
         assertFalse(cpp.contains("ColorNativeState"), "should not reference a concrete type from another module")
 
         // Cross-module return dispatches at runtime by class name.

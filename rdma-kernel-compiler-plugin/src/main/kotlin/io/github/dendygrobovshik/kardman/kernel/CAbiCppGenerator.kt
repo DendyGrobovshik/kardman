@@ -129,6 +129,10 @@ class CAbiCppGenerator(
 // through the function-pointer registry. The inline wrappers keep call sites
 // unchanged.
 """)
+        for (info in infos.filter { it.nativeReplacement }) {
+            out.write(cWrapper("void*", names.symbol("shell", info.qualifiedName), listOf("int64_t" to "id")) + "\n")
+            out.write(cWrapper("int64_t", names.symbol("classBlock", info.qualifiedName), listOf("void*" to "handle")) + "\n")
+        }
         for (info in infos) {
             for (ctor in info.constructors) {
                 val params = ctor.parameters.map { memberCppType(it.type) to it.name }
@@ -224,6 +228,7 @@ $nsClose} // namespace rdma
 #include "RdmaBridge$fileSuffix.h"
 #include "RdmaComposeCAbi.h"
 #include <RdmaHostArgs.h>
+#include <RdmaClassObjects.h>
 #include "RdmaLog.h"
 """)
         // Include the other value-type proxies so cross-referencing fields/params
@@ -323,13 +328,8 @@ $body}
                     prop.type == "kotlin.Long" -> { argBlock = ""; argExpr = "rdmaCheckedJLong(r, args[0])" }
                     prop.type == "kotlin.Double" || prop.type == "kotlin.Float" -> { argBlock = ""; argExpr = "args[0].getNumber()" }
                     else -> {
-                        argBlock = "    void* v = nullptr;\n" +
-                            "    if (!args[0].isNull() && args[0].isObject()) {\n" +
-                            "        auto argObj = args[0].asObject(r);\n" +
-                            "        auto argState = std::static_pointer_cast<${rdmaClassByName(prop.type, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(r));\n" +
-                            "        if (argState) v = argState->handle();\n" +
-                            "    }\n"
-                        argExpr = "v"
+                        argBlock = "    RdmaClassArgumentCAbi classArg(r, args[0], \"${prop.type}\");\n"
+                        argExpr = "classArg.handle()"
                     }
                 }
                 out.write("""static jsi::Value ${info.proxyName}_$setterName(jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* argv, size_t count) {
@@ -382,6 +382,7 @@ $argBlock    $setFn(state->handle(), $argExpr);
                     if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
                     expr = "cpp_${param.name}.c_str()"
                 } else if (param.isList || isObjectRef(param.type)) {
+                    if (!param.isList && !param.isMap) out.write("    RdmaClassArgumentCAbi classArg_${param.name}(r, args[$idx], \"${param.type}\");\n")
                     out.write("    void* arg_${param.name} = nullptr;\n")
                     out.write("    if (count > $idx && !args[$idx].isUndefined() && !args[$idx].isNull() && args[$idx].isObject()) {\n")
                     out.write("        auto argObj = args[$idx].asObject(r);\n")
@@ -390,8 +391,7 @@ $argBlock    $setFn(state->handle(), $argExpr);
                     } else if (param.isMap) {
                         out.write("        arg_${param.name} = materializeMap(r, argObj, \"${param.mapKeyType ?: ""}\", \"${param.mapValueType ?: ""}\");\n")
                     } else {
-                        out.write("        auto argState = std::static_pointer_cast<${rdmaClassByName(param.type, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(r));\n")
-                        out.write("        if (argState) arg_${param.name} = argState->handle();\n")
+                        out.write("        arg_${param.name} = classArg_${param.name}.handle();\n")
                     }
                     out.write("    }\n")
                     if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
@@ -536,6 +536,7 @@ void register${info.proxyName}Bridge(jsi::Runtime& rt) {
                     if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
                     expr = "cpp_${param.name}.c_str()"
                 } else if (param.isList || isObjectRef(param.type)) {
+                    if (!param.isList && !param.isMap) out.write("    RdmaClassArgumentCAbi classArg_${param.name}(rt, args[$idx], \"${param.type}\");\n")
                     out.write("    void* arg_${param.name} = nullptr;\n")
                     out.write("    if (count > $idx && !args[$idx].isUndefined() && !args[$idx].isNull() && args[$idx].isObject()) {\n")
                     out.write("        auto argObj = args[$idx].asObject(rt);\n")
@@ -544,8 +545,7 @@ void register${info.proxyName}Bridge(jsi::Runtime& rt) {
                     } else if (param.isMap) {
                         out.write("        arg_${param.name} = materializeMap(rt, argObj, \"${param.mapKeyType ?: ""}\", \"${param.mapValueType ?: ""}\");\n")
                     } else {
-                        out.write("        auto argState = std::static_pointer_cast<${rdmaClassByName(param.type, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(argObj.getNativeState(rt));\n")
-                        out.write("        if (argState) arg_${param.name} = argState->handle();\n")
+                        out.write("        arg_${param.name} = classArg_${param.name}.handle();\n")
                     }
                     out.write("    }\n")
                     if (guarded) out.write("    if (count <= $idx || args[$idx].isUndefined()) mask |= (1 << $idx);\n")
@@ -587,7 +587,16 @@ void register${info.proxyName}Bridge(jsi::Runtime& rt) {
         out.write("    return create${info.proxyName}Wrapper(rt, handle);\n}\n\n")
 
         // wrapper
+        val unwrap = if (info.nativeReplacement) """
+    const auto block = ${names.symbol("classBlock", info.qualifiedName)}(handle);
+    if (block) {
+        auto instance = rdmaUnwrapClass(rt, block);
+        rdma_disposeStableRef(handle);
+        return instance;
+    }
+""" else ""
         out.write("""jsi::Object create${info.proxyName}Wrapper(jsi::Runtime& rt, void* handle) {
+$unwrap
     auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.proxyName}Proto));
     jsObj.setNativeState(rt, std::make_shared<${info.proxyName}NativeState>(handle));
     return jsObj;
@@ -627,6 +636,7 @@ $nsClose} // namespace rdma
 #include "RdmaCAbi$fileSuffix.h"
 #include <RdmaPackageObject.h>
 #include <RdmaHostArgs.h>
+#include <RdmaClassObjects.h>
 #include "RdmaWidgetBridge$fileSuffix.h"
 #include "RdmaVtable.h"
 #include "RdmaNativeStateCAbi.h"
@@ -693,6 +703,16 @@ static jsi::Value js_${names.symbol("valueOf", e.qualifiedName)}(jsi::Runtime& r
         for (info in infos) {
             cpp.write("    register${info.proxyName}Bridge(rt);\n")
         }
+        for (info in infos.filter { it.nativeReplacement }) {
+            cpp.write("""
+    rdmaRegisterClassShell("${info.qualifiedName}", [](jsi::Runtime& r, int64_t block) -> void* {
+        auto shell = ${names.symbol("shell", info.qualifiedName)}(block);
+        checkKotlinError(r);
+        return shell;
+    });
+""")
+        }
+
         for (info in infos) {
             val target = targets.getValue(info.packageName)
             val createFnName = RdmaBridgeNames.factory(info.className)
@@ -855,10 +875,10 @@ $nsClose} // namespace rdma
                         emitParam(sb, idx, "$decl;", extract, guarded, "$decl;")
                         argNames.add("cpp_${p.name}.c_str()")
                     } else {
+                        sb.append("    RdmaClassArgumentCAbi rdmaClassArg_${p.name}(r, args[$idx], \"${ty.fqn}\");\n")
                         sb.append("    void* arg_${p.name} = nullptr;\n")
                         sb.append("    if (!args[$idx].isUndefined() && !args[$idx].isNull() && args[$idx].isObject()) {\n")
-                        sb.append("        auto argState = std::static_pointer_cast<${rdmaClassByName(ty.fqn, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(args[$idx].asObject(r).getNativeState(r));\n")
-                        sb.append("        if (argState) arg_${p.name} = argState->handle();\n")
+                        sb.append("        arg_${p.name} = rdmaClassArg_${p.name}.handle();\n")
                         sb.append("    }\n")
                         if (guarded) sb.append("    if (args[$idx].isUndefined()) mask |= (1 << $idx);\n")
                         argNames.add("arg_${p.name}")
@@ -1072,11 +1092,8 @@ $nsClose} // namespace rdma
                     guard()
                     argNames.add("cpp_${p.name}.c_str()")
                 } else {
-                    sb.append("    void* arg_${p.name} = nullptr;\n")
-                    sb.append("    if (!args[$argIdx].isUndefined() && !args[$argIdx].isNull() && args[$argIdx].isObject()) {\n")
-                    sb.append("        auto argState = std::static_pointer_cast<${rdmaClassByName(ty.fqn, allClasses)?.proxyName?.let { it + "NativeState" } ?: "RdmaObjectNativeStateCAbi"}>(args[$argIdx].asObject(r).getNativeState(r));\n")
-                    sb.append("        if (argState) arg_${p.name} = argState->handle();\n")
-                    sb.append("    }\n")
+                    sb.append("    RdmaClassArgumentCAbi classArg_${p.name}(r, args[$argIdx], \"${ty.fqn}\");\n")
+                    sb.append("    void* arg_${p.name} = classArg_${p.name}.handle();\n")
                     guard()
                     argNames.add("arg_${p.name}")
                 }
@@ -1157,11 +1174,8 @@ $nsClose} // namespace rdma
             guard()
             argNames.add("arg_${p.name}")
         } else {
-            sb.append("    void* arg_${p.name} = nullptr;\n")
-            sb.append("    if (!args[$argIdx].isUndefined() && !args[$argIdx].isNull() && args[$argIdx].isObject()) {\n")
-            sb.append("        auto argState = std::static_pointer_cast<RdmaObjectNativeStateCAbi>(args[$argIdx].asObject(r).getNativeState(r));\n")
-            sb.append("        if (argState) arg_${p.name} = argState->handle();\n")
-            sb.append("    }\n")
+            sb.append("    RdmaClassArgumentCAbi classArg_${p.name}(r, args[$argIdx], \"${p.type}\");\n")
+            sb.append("    void* arg_${p.name} = classArg_${p.name}.handle();\n")
             guard()
             argNames.add("arg_${p.name}")
         }

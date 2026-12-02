@@ -264,9 +264,11 @@ fun foo_polyfill(...): ... = { /* emulatable implementation via @RDMA primitives
 
 ### 6.4 How a polyfill works vs native
 
+The replacement invariant below applies to every dynamic release of an existing symbol.
+
 The source Kotlin contains a function call; it compiles to a function call in JS. What actually gets invoked — native via JSI/JNI or the polyfill in JS — is determined **at bundle load time**. Mechanically this is just putting a function on a JS object; the caller doesn't care. **The polyfill takes priority over the native** (this is exactly a hotfix); the priority is remembered at load time, with no per-call dynamic checks.
 
-A polyfill replaces a kernel symbol **everywhere**: for plugin code, which calls it through `RDMA.*`, and for native kernel code, which reaches it through hotfix slots (`RDMA.installSlot`). JS is executed only by the Hermes thread, so a native caller on another thread waits for it ([runtime_rework.md §6.4](runtime_rework.md)). A change that some call sites could not run yet — today `suspend` functions, functions with function-typed parameters or results, widgets, class members and properties — is refused as a hotfix and needs a static release ([runtime_rework.md §6.8](runtime_rework.md)).
+A polyfill replaces a kernel symbol **everywhere**: for plugin code, which calls it through `RDMA.*`, and for native kernel code, which reaches it through hotfix slots (`RDMA.installSlot`). JS is executed only by the Hermes thread, so a native caller on another thread waits for it ([runtime_rework.md §6.4](runtime_rework.md)). A change that some call sites could not run yet — today `suspend` functions, functions with function-typed parameters or results, widgets, top-level properties and unsupported class shapes — is refused as a hotfix and needs a static release ([runtime_rework.md §6.8](runtime_rework.md)).
 
 ### 6.5 Shared-state detection (deferred optimization)
 
@@ -296,26 +298,63 @@ To safely cut a polyfill into delta pieces, the materializer must know whether t
   `@RDMA` from the start; otherwise the change needs a static release.
 - **Reset on swap.** When every user of a variable moves into a polyfill, the JS copy starts from
   the initializer; a value accumulated in the native is not carried over.
-- **Instance fields are not runtime-local**: an object lives in one runtime. A polyfill of a method
-  of an existing native class cannot reach its non-`@RDMA` fields.
+- **Instance state has one home**: all instance fields, including private fields, belong to
+  the runtime holding that instance's state. In the agreed whole-class update model (§6.7),
+  the replacement class and its instance state live together in Hermes. Individual fields
+  are not distributed between the native instance and Hermes.
 
-### 6.7 Behaviour, not structure
+### 6.7 Whole-class dynamic updates
 
-A dynamic release changes **behaviour**: functions, methods, computed properties without a field.
-It cannot change the **structure** of an object the native at `H` creates — the native layout and
-construction are compiled in. So these are non-emulatable and need a static release:
+**Implemented for the subset below (2026-12-02).** The unit of replacement is an
+entire `@RDMA` class. A change to a member or its required implementation closure delivers
+the replacement class together with its internal helpers as a polyfill. The replacement's
+instance state is stored entirely in Hermes.
+The replacement must satisfy the emulatability and released-API compatibility rules.
 
-- a changed constructor or `init` block, a changed field initializer;
-- a method change that reads or writes a non-`@RDMA` field of an existing native class (§6.6).
+- Calls inside the replacement class execute in Hermes, including calls to private helpers.
+- All instance fields of the replacement class are stored in Hermes, including private fields.
+- Every external construction, method call and property access must reach the selected class
+  implementation, including calls from unchanged native code and previously released plugins.
+- An external caller can be another class in the same module. Kotlin `internal` visibility
+  therefore does not make a member internal to the class. Native forwarding covers these accesses as well as public API. Plugin stubs continue
+  to expose only public members.
+- `@RDMA` on the class establishes this boundary. The agreed direction does not require an
+  explicit annotation on each member. Internal implementation calls stay within the class.
 
-Classes added after `H` are not affected: they live entirely in JS. To keep construction logic
-hotfixable, create objects through an `@RDMA` factory function: it is an ordinary top-level
-function with a slot, and the constructor stays thin.
+**Activation remains open.** The lifetime of existing instances when a class update takes
+effect still needs a defined contract. Updating without restarting the application process
+is desired. Selecting an activation mechanism and the treatment of existing instances
+requires a separate decision. Migrating live instance state between class versions is
+excluded (2026-12-02). See §8.5.
 
-*Open:* a new field on an existing native class (non-emulatable vs. a framework side table with a
-constant initializer) and a per-class layout fingerprint in the manifest, which lets the release
-tell structure changes from behaviour changes reliably. Until then class changes are refused as a
-hotfix altogether (§6.4).
+**Session ownership (2026-12-02).** All user-kernel state belongs to the Kardman session,
+including native Kotlin `object`, companion and top-level state. Restarting a session must
+initialize that state for the new session. Recreating Hermes alone does not meet this
+contract. Native kernel code needs compiler support for the session lifetime. Host-owned
+services supplied to Kardman retain the lifetime assigned by the embedding application.
+
+**Current implementation.** A replacement loaded before construction supports a final,
+non-data, non-value class with one primary constructor, no nested types (including companions), no superclass other
+than `Any`, and no declared `equals`/`hashCode`/`toString` overrides. Externally callable
+inline members and `@JvmField` properties are excluded. Constructor arguments and
+public/internal member types must be `Int`, `Float`, `Double`, `Boolean`, `String` or
+`Unit` (including supported nullable scalar values). Private state may use other types
+when its complete implementation closure is emulatable. Unsupported shapes require a
+static release; new/restored JS classes retain their existing materializer limits.
+
+The native constructor becomes a typed shell and skips the old field initializers and
+`init` blocks. Public/internal method and property accesses forward to the Hermes-owned
+instance. Crossing JS → native → JS keeps access to that instance's state through a
+retained dispatcher; it does not establish a new cross-runtime equality or wrapper-identity
+contract. Native holder collection releases the dispatcher on the Hermes thread. The JS
+instance does not retain the native shell.
+
+Release validation records bridge availability in the changelog and checks the native
+state at each supported H. Current source eligibility cannot make an older native build
+acquire the bridge. Existing callable signatures, including property types and nullability,
+remain protected. New fields and private layout changes do not require native storage.
+Activation for already existing instances is outside this implementation.
+See [runtime_rework.md §6.5](runtime_rework.md#65-dynamic-class-updates--agreed-semantics).
 
 ## 7. API lifecycle and plugin currency
 
@@ -436,6 +475,28 @@ never run side by side — they would otherwise each keep their own copy of the 
 (§6.6). Updated kernel functions switch for every caller at the same moment, including calls from
 components already on screen — a deliberate simplification instead of a state machine. The host
 stages polyfills before the plugins that need them.
+
+**Open for whole-class updates (2026-12-02).** These existing update points do not yet
+define the lifetime of native class instances during replacement. Closing a screen or
+recreating Hermes alone does not establish a reset of native services, background work,
+or retained references. The activation contract must define their treatment and preserve
+the replacement invariant. Applying updates without restarting the process is a desired
+scenario. The activation mechanism remains open. Class replacements must be loaded before constructing affected instances until
+that activation contract is implemented.
+
+**Session restart direction (2026-12-02; implementation pending).** An embedded Kardman
+session may be ended and recreated inside the existing application process. Its UI,
+background work, native user-kernel state and Hermes belong to that session. The next
+session loads a single selected set of bundles before creating user-kernel objects.
+Live instance state is not migrated. Host integration must end access to the closed
+session and release its references before the next one is exposed.
+
+Within a session, screens share one Hermes runtime and one kernel API. Plugins compiled
+against different kernel versions use the actual host's H and G to resolve a common F
+per kernel module and the required R bundles. Their compilation versions do not select
+private kernel implementations. A session bundle plan must contain a consistent choice
+of F/R for all selected plugins. Separate component compositions retain their own UI
+state, while plugin module state and the kernel API are shared.
 
 ## 9. Releases
 

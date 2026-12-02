@@ -47,7 +47,9 @@ object RdmaAnalysisMerge {
             else base.copy(
                 hash = RdmaContentHasher.sha256(variants.joinToString("|") { it.hash }),
                 emulatable = variants.all { it.emulatable },
-                classPolyfill = variants.firstOrNull { it.classPolyfill?.blocker != null }?.classPolyfill ?: base.classPolyfill,
+                classPolyfill = (variants.firstOrNull { it.classPolyfill?.blocker != null }?.classPolyfill ?: base.classPolyfill)?.let { shape ->
+                    shape.copy(api = shape.api?.copy(nativeReplacement = variants.all { it.classPolyfill?.api?.nativeReplacement == true }))
+                },
                 nativeRefs = variants.flatMap { it.nativeRefs }.distinct().sorted(),
             )
         }
