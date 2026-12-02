@@ -32,7 +32,7 @@ object RdmaSourceSnapshot {
         val sources = mutableMapOf<String, String>()
         val fileTexts = mutableMapOf<String, String>()
         val fileHeaders = mutableMapOf<String, String>()
-        for (decl in analysis.declarations) {
+        for (decl in analysis.declarations + analysis.polyfills.mapNotNull { it.implementation }) {
             val range = decl.sourceRange ?: continue
             val text = fileTexts.getOrPut(range.file) {
                 runCatching { File(range.file).readText() }.getOrNull() ?: ""
@@ -51,6 +51,7 @@ object RdmaSourceSnapshot {
                 RdmaSymbolSources(
                     analysis.moduleId, sources, analysis.bridgeFunctions,
                     analysis.declarations.mapNotNull { d -> d.classPolyfill?.let { d.fqn to it } }.toMap(),
+                    analysis,
                 ),
             ),
         )

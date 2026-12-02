@@ -20,23 +20,9 @@ import io.github.dendygrobovshik.kardman.types.ChangelogChange
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 
-/**
- * Enforces the `@Deprecated`-before-removal rule (§7.1, S3/S4, §5.5).
- *
- * Removing a public `@RDMA` boundary symbol (a class or a top-level function/property) without a
- * prior `@Deprecated` period is:
- *  - for an `internal` (framework-owned) module — an **error** (the release is rejected);
- *  - for a user module — a **warning**: the release passes and we back the user up by serving an
- *    `R` polyfill for the removed symbol.
- *
- * Members of a retained class are checked separately against its exported bridge surface.
- */
+/** One removal policy for every kernel module, independent of ownership. */
 object RdmaRemovalPolicy {
-
-    data class Report(
-        val errors: List<String> = emptyList(),
-        val warnings: List<String> = emptyList(),
-    ) {
+    data class Report(val errors: List<String> = emptyList()) {
         val hasErrors: Boolean get() = errors.isNotEmpty()
     }
 
@@ -44,32 +30,10 @@ object RdmaRemovalPolicy {
         changelog: Changelog,
         module: String,
         removedFqns: Set<String>,
-        internalModules: Set<String>,
-    ): Report {
-        if (removedFqns.isEmpty()) return Report()
-        val lastKnown = RdmaChangelog.lastKnown(changelog, module)
-        val isInternal = module in internalModules
-        val errors = mutableListOf<String>()
-        val warnings = mutableListOf<String>()
-
-        for (fqn in removedFqns.sorted()) {
-            val info = lastKnown[fqn] ?: continue
-            if (!info.isRdma) continue
-            val symbolKind = info.symbolKind ?: continue
-            val boundary = symbolKind == RdmaSymbolKind.CLASS ||
-                symbolKind == RdmaSymbolKind.TOP_LEVEL_FUNCTION ||
-                symbolKind == RdmaSymbolKind.TOP_LEVEL_PROPERTY
-            if (!boundary) continue
-            if (info.deprecated) continue
-
-            if (isInternal) {
-                errors += "internal removal of '@RDMA $fqn' without a prior @Deprecated period is rejected"
-            } else {
-                warnings += "user-module removal of '@RDMA $fqn' without @Deprecated; serving an R polyfill"
-            }
-        }
-        return Report(errors, warnings)
-    }
+        restoredFqns: Set<String>,
+    ): Report = Report(removedBoundaries(changelog, module, removedFqns)
+        .filter { !it.deprecated && it.fqn !in restoredFqns }
+        .map { "Cannot remove '@RDMA ${it.fqn}' without a prior @Deprecated period or a working R polyfill" })
 
     /**
      * A surviving class keeps its existing proxy. R currently restores a whole removed class,

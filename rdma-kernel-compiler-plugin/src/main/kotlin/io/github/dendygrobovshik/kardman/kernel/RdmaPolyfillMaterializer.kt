@@ -70,6 +70,17 @@ object RdmaPolyfillMaterializer {
 
     fun resetForward(module: String): List<PolyfillSourceFile> = listOf(forwardMain(module, "native", emptyList(), emptyList()))
 
+    internal fun materializeReverse(
+        plan: RdmaReversePolyfills.Plan, snapshot: RdmaSymbolSources, current: RdmaAnalysis,
+    ): List<PolyfillSourceFile> = render(plan.sources.map { saved ->
+        val declaration = saved.declaration
+        val header = extractHeader(saved.text).ifBlank { packageLine(packageOf(declaration.fqn)) }
+        val body = saved.text.lines().filterNot(::isHeaderLine).joinToString("\n")
+        val shape = if (saved.export != null && declaration.kind == RdmaSymbolKind.CLASS) declaration.classPolyfill else null
+        Source(saved.file, header, injectDefaultPrologue(stripAnnotations(body), declaration), declaration.fqn,
+            saved.export?.let { Export(it, shape) })
+    }, snapshot.bridgeFunctions + current.bridgeFunctions)
+
     /** Restores removed functions and classes together so that the entire R bundle runs one main. */
     fun materializeRemoved(
         analysis: RdmaAnalysis,

@@ -54,7 +54,7 @@ data class RdmaSourceRange(
  * set the `floor` (§5.2, §5.3).
  *
  * [deprecated] is `true` when the declaration is annotated with Kotlin's `@Deprecated` — the
- * mandatory first step before removal (§7.1, S3).
+ * migration signal; mandatory before removal without a working R polyfill (§7.1, S3).
  *
  * [isMutable] is `true` for `var` properties; used by shared-state detection (§6.5) to decide
  * whether a polyfill can be cut into delta pieces.
@@ -142,6 +142,8 @@ data class RdmaPolyfill(
     val target: String,
     val fqn: String,
     val sourceRange: RdmaSourceRange? = null,
+    /** Proof metadata for the implementation; excluded from the public and hashed API. */
+    val implementation: RdmaDeclaration? = null,
 )
 
 /**

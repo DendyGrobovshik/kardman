@@ -90,7 +90,12 @@ The plugin has three numeric characteristics:
 - **1, 2, 3, 6, 7, 9** — without an app update (`release-dynamic`).
 - **6** — an optimization: the user moves heavy logic (e.g. parsing) into the kernel. Until the next `release-static` this is a polyfill, then it is baked into the native; baking is invisible to the user.
 - **4** — if emulatable, no app update (hotfix): bump the counter, polyfill, `H` does not move. **A hotfix must not bump `minHost`** (see §9). If non-emulatable — only `release-static`.
-- **5, 7** — removal of public API. Removing an `@RDMA` symbol (ours or a user's) must go through `@Deprecated`: first the symbol is marked `@Deprecated` (transparent in code — the plugin developer sees a warning and migrates; `replaceWith`/LLM help), and only when nobody uses it is it removed (`changelog remove`). Removal without `@Deprecated`: for `internal` — **error** (release rejected); for a user module — **warning**: the release passes, and we back them up by serving `R` polyfills so old plugins don't break on new hosts.
+- **5, 7** — one removal rule for every kernel module. An emulatable removed `@RDMA`
+  symbol is automatically retained in `R`, including its required private implementation
+  closure. This applies with or without a prior `@Deprecated` period. Deprecation remains
+  the migration signal for plugin authors; it does not disable compatibility for old plugins.
+  If no working automatic or manual polyfill exists, removal without prior `@Deprecated`
+  is rejected. Missing source or emulatability evidence is also a release error.
 - **8** — non-emulatable functionality may be added to any kernel module; then → `release-static`.
 - **9** — there is no "rollback" as a backward move: we release a new version with the previous code, `version` grows forward, clients update via re-sync (§8.2). This is safer than moving the "current" version backward.
 - **Typical flow**: a simple user writes code in the plugin — it appears in the app by itself. An advanced user moves heavy logic into the kernel and may add non-emulatable functionality through a static release.
@@ -118,7 +123,7 @@ Principle: **compatibility is determined by the API used, and the range is a con
 There are two sets of polyfills, and it is important not to confuse them:
 
 - **`F(module, H, G)`** — "what was *added or changed* in the kernel after version `H`". These are polyfills that let a **new plugin** work on an **old** app: the symbol appeared after `H`, so it isn't in the old native — we provide a JS version.
-- **`R(module, G)`** — "what was removed from the kernel *without a completed migration*". A safety net: normally removal is preceded by a `@Deprecated` period, so there are no old users; `R` catches only those who didn't migrate in time (or removed without deprecation). That is, these are polyfills that let an old plugin work on a new app where some functionality was cut out of the kernel.
+- **`R(module, G)`** — emulatable implementations removed from the kernel, retained for supported old plugins. A prior `@Deprecated` does not suppress `R`. These polyfills let an old plugin work on a new app where the original native API is absent.
 
 `G` in the keys: a polyfill is compiled to Hermes bytecode, so it is bound to the
 generation's `hermesc`/bytecode version (see [toolchain_compatibility.md](toolchain_compatibility.md)).
@@ -174,9 +179,21 @@ wants it can build it on top.
 
 ### 5.5 Forward compatibility (old plugin on a new host)
 
-- The normal scenario is `@Deprecated` → migration → removal, so an old plugin on a new host does *not* reference the removed symbol.
-- `R` kicks in only if the symbol was removed before migration (for `internal` — impossible, error; for a user module — a possible mistake): then the old plugin receives an `R` polyfill, and we back the user up.
-- A non-emulatable `S` can be removed only by: honest removal after migration (no users left) or a manual polyfill (→ emulatable, in `R`). We **monitor and prevent** such situations: before removing a non-emulatable symbol we force the plugin authors to update (see §7.4), and we remove only when we are sure nobody is harmed.
+- Deprecation asks plugin authors to migrate. It does not prove that all supported old
+  plugins have migrated.
+- Every removed emulatable boundary gets an `R` polyfill, independent of module ownership
+  and prior deprecation. Its saved implementation includes private helpers; calls to other
+  `@RDMA` APIs continue through their selected bridge implementations.
+- The release snapshot stores the source and analysis graph needed to verify and compile
+  the retained closure. Native-only dependencies, missing proof or an unsupported bridge
+  prevent automatic restoration. If no automatic/manual `R` is possible, removal requires
+  a previous deprecation release and migration. The deprecation gate itself does not
+  verify that every caller has migrated.
+- R bundles record their API dependencies. If a dependency is removed later, re-sync also
+  resolves its `R` and refuses the plugin when the required implementation is unavailable.
+  A release also refuses to remove a dependency of an already indexed `R` without a
+  replacement, even when that dependency was deprecated. Keep its compatibility API
+  until the dependent `R` is retired.
 - A removed FQN is **tombstoned** (§2.1): it never reappears, so an old plugin cannot get "a new symbol with the same name but different semantics".
 
 ### 5.6 Parameter-level compatibility (default parameters)
@@ -364,8 +381,8 @@ See [runtime_rework.md §6.5](runtime_rework.md#65-dynamic-class-updates--agreed
 | --- | --- | --- |
 | **S1. Introduction** | changelog `add` → `F`, `minHost` doesn't grow | only `release-static`; the user raises `minHost` |
 | **S2. Change** | changelog `modify` → `F`, the hotfix reaches everyone | only `release-static` (or a manual polyfill) |
-| **S3. Deprecation** | `@Deprecated`, a mandatory step before removal | same |
-| **S4. Removal** | changelog `remove` after migration; `R` only on violation (warning for user, error for internal) | only after S3; honest removal without `R` |
+| **S3. Deprecation** | `@Deprecated`, recommended migration signal; does not suppress `R` | required before removal without a working polyfill |
+| **S4. Removal** | changelog `remove` → automatic `R`, with the same rule in every module | only after S3 and migration, or supply a working manual `R` |
 | **S5. Removal from R** | per the retention policy (see §7.3) | no equivalent |
 
 After S4 the FQN is **tombstoned** and never reappears.
@@ -387,7 +404,7 @@ Degradation (to the right) is driven by the **kernel**; recovery (up) by a **plu
 
 ### 7.3 Retention policy (removal from `R`)
 
-`R` exists only as a safety net against violations (removal without `@Deprecated` in a user module), so it is small. A symbol is removed from `R` when **both**: (a) **≥ 90 days** have passed since removal, **and** (b) live plugins using it (per re-sync) are **< 0.01%**. `F(module, H, G)` is kept for the supported window of app versions.
+`R` retains removed emulatable API for old plugins, including API that was previously deprecated. A symbol is removed from `R` when **both**: (a) **≥ 90 days** have passed since removal, **and** (b) live plugins using it (per re-sync) are **< 0.01%**. Indirect use through another `R` counts as live use too. `F(module, H, G)` is kept for the supported window of app versions.
 
 ### 7.4 Update mandatoriness
 
@@ -569,4 +586,4 @@ All the complexity above is the internals of the system. The developer doesn't s
 - Writes tests for their own symbols.
 - Runs `release-dynamic`.
 
-Everything else — versions, polyfills, compatibility, migration via `@Deprecated` — the system does itself. From the developer we only need: remove symbols via `@Deprecated`, and ship non-emulatable functionality through a static release.
+Everything else — versions, polyfills, compatibility, migration via `@Deprecated` — the system does itself. Deprecate APIs to request migration, retain a working polyfill when emulatable, and ship non-emulatable functionality through a static release.

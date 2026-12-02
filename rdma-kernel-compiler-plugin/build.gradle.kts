@@ -70,7 +70,7 @@ fun releaseTask(name: String, command: String) = tasks.register<JavaExec>(name) 
         project.findProperty("versionsDir")?.toString()
             ?: error("pass -PversionsDir=/path/to/versions"),
         project.findProperty("polyfillOutDir")?.toString() ?: "",
-        project.findProperty("internalModules")?.toString() ?: "internal",
+        "", // Reserved positional argument for older CLI scripts; module ownership is irrelevant.
         project.findProperty("telemetryFile")?.toString() ?: "",
         "--rdmaConfig",
         rdmaPolicyFile(),

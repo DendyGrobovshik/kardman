@@ -37,8 +37,8 @@ enum class ChangelogChangeKind {
  * status is folded along with the hash so removal can be validated against it (§7.1, S3/S4).
  *
  * [isRdma] and [kind] record the declaration's public-API role at this change, so a later
- * `remove` can distinguish a public `@RDMA` boundary symbol (removal requires prior
- * `@Deprecated`) from a private helper (removable freely) and from a class member (covered by
+ * `remove` can distinguish a public `@RDMA` boundary symbol (removal requires
+ * a working R or prior `@Deprecated`) from a private helper (removable freely) and from a class member (covered by
  * its enclosing class's deprecation).
  */
 @Serializable
@@ -103,4 +103,6 @@ data class RdmaSymbolSources(
     val sources: Map<String, String> = emptyMap(),
     val bridgeFunctions: List<RdmaPolyfillCallable> = emptyList(),
     val classPolyfills: Map<String, RdmaClassPolyfill> = emptyMap(),
+    /** Release-time proof and dependency graph for automatic reverse polyfills. */
+    val analysis: RdmaAnalysis? = null,
 )

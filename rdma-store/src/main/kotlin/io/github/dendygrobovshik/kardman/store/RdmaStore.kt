@@ -149,7 +149,15 @@ class RdmaStore(
     @Synchronized
     fun recordLive(usedSymbols: List<String>) {
         totalLive++
-        usedSymbols.distinct().forEach { usageBySymbol[it] = (usageBySymbol[it] ?: 0) + 1 }
+        val needed = usedSymbols.toMutableSet()
+        val queue = ArrayDeque(usedSymbols)
+        while (queue.isNotEmpty()) {
+            val symbol = queue.removeFirst()
+            val dependencies = index.r.values.flatMap { it.values }.flatten()
+                .filter { symbol in it.symbols }.flatMap { it.dependencies }
+            for (dependency in dependencies) if (needed.add(dependency)) queue.addLast(dependency)
+        }
+        needed.forEach { usageBySymbol[it] = (usageBySymbol[it] ?: 0) + 1 }
     }
 
     @Synchronized
@@ -181,14 +189,37 @@ class RdmaStore(
             val removedAt = Instant.parse(removal.time)
             return RdmaStoreEngine.isRRetained(removedAt, now, usageFraction(fqn, now))
         }
-        fun reverse(fqn: String, removal: ChangelogEntry): String? {
-            if (!retained(fqn, removal)) return null
-            return index.r[removal.module]?.get(request.hostGeneration)?.firstOrNull { ref ->
-                ref.version == removal.version && fqn in ref.symbols
-            }?.hash
+        fun reverse(fqn: String): List<String>? {
+            val visiting = mutableSetOf<String>()
+            val bundles = linkedSetOf<String>()
+            fun resolve(symbol: String): Boolean {
+                if (!visiting.add(symbol)) return true
+                val removed = removalNeedingBundle(symbol)
+                val ref = if (removed != null) {
+                    if (!retained(symbol, removed)) return false
+                    index.r[removed.module]?.get(request.hostGeneration)?.firstOrNull {
+                        it.version == removed.version && symbol in it.symbols
+                    } ?: return false
+                } else {
+                    val owner = changelog.entries.lastOrNull { entry ->
+                        entry.changes.any { it.fqn == symbol && it.kind != ChangelogChangeKind.REMOVE }
+                    } ?: return false
+                    val nativeState = nativeModule(owner.module)
+                    if (symbol in nativeState && owner.module in bakedModules) return true
+                    if (nativeState.isNotEmpty() && owner.module !in bakedModules) return false
+                    val forwardRef = index.f[owner.module]?.get(request.hostVersion.toString())?.get(request.hostGeneration)
+                        ?: return false
+                    if (forwardRef.version < owner.version) return false
+                    forwardRef
+                }
+                for (dependency in ref.dependencies) if (!resolve(dependency)) return false
+                bundles += ref.hash
+                return true
+            }
+            return if (resolve(fqn)) bundles.toList() else null
         }
         fun stateOf(release: PluginRelease): PluginState = RdmaStoreEngine.pluginState(changelog, release.contract.usedSymbols) { fqn ->
-            removalNeedingBundle(fqn)?.let { reverse(fqn, it) != null } ?: true
+            removalNeedingBundle(fqn)?.let { reverse(fqn) != null } ?: true
         }
 
         // A candidate is runnable only when every dependency of *that release* exists on this
@@ -205,12 +236,24 @@ class RdmaStore(
             val r = mutableListOf<String>()
             for (fqn in release.contract.usedSymbols) {
                 val removal = removalNeedingBundle(fqn) ?: continue
-                r += reverse(fqn, removal) ?: return@firstNotNullOfOrNull null
+                r += reverse(fqn) ?: return@firstNotNullOfOrNull null
             }
             Candidate(release, f, r.distinct())
         }
         val state = current?.let(::stateOf) ?: target?.release?.let(::stateOf) ?: PluginState.CURRENT
-        if (current != null && state != PluginState.BROKEN) recordSeen(id, request.version, current.contract.usedSymbols, now)
+        if (current != null && state != PluginState.BROKEN) {
+            val needed = current.contract.usedSymbols.toMutableSet()
+            val queue = ArrayDeque(current.contract.usedSymbols)
+            while (queue.isNotEmpty()) {
+                val symbol = queue.removeFirst()
+                val removal = removals[symbol] ?: continue
+                val ref = index.r[removal.module]?.get(request.hostGeneration)?.firstOrNull {
+                    it.version == removal.version && symbol in it.symbols
+                } ?: continue
+                for (dependency in ref.dependencies) if (needed.add(dependency)) queue.addLast(dependency)
+            }
+            recordSeen(id, request.version, needed.toList(), now)
+        }
         val status = when {
             target == null && state == PluginState.BROKEN -> ResyncStatus.REFUSED
             target == null -> ResyncStatus.UNAVAILABLE

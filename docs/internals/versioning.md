@@ -91,9 +91,12 @@ Gates:
 
 - **Signatures** — reordering, removing, renaming, retyping or inserting a parameter is
   rejected; appending a defaulted parameter is allowed (default values are not compared).
-- **Removal** — removing a public `@RDMA` symbol without a prior `@Deprecated` period is an
-  error in an `internal` module and a warning in a user module (an `R` polyfill is
-  materialized from `rdma_sources.json`). Private helpers and class members are exempt.
+- **Removal** — the same rule applies to every kernel module. Removed emulatable API
+  is retained in `R`, even after prior `@Deprecated`. The saved analysis and source include
+  its private implementation closure. An API without a working `R` requires prior
+  deprecation; missing proof is rejected. Members of a surviving class must retain their
+  existing bridge ABI. Reverse bundles record external API dependencies so re-sync can
+  select transitive `R` bundles and count indirect use for retention.
 
 Only CI writes the changelog, at merge time.
 

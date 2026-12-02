@@ -69,19 +69,27 @@ class RdmaRemovalPolicyTest {
     // --- removal gate --------------------------------------------------------
 
     @Test
-    fun `internal removal without deprecation is an error`() {
+    fun `removal without deprecation or R is an error in a framework module`() {
         val c = changelog(entry(1, "internal", change("a.Foo", ChangelogChangeKind.ADD)))
-        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.Foo"), setOf("internal"))
+        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.Foo"), emptySet())
         assertTrue(report.hasErrors)
         assertTrue(report.errors.any { it.contains("a.Foo") })
     }
 
     @Test
-    fun `user-module removal without deprecation is a warning`() {
+    fun `removal without deprecation or R is an error in a user module`() {
         val c = changelog(entry(1, "user_alice", change("a.Foo", ChangelogChangeKind.ADD)))
-        val report = RdmaRemovalPolicy.validate(c, "user_alice", setOf("a.Foo"), setOf("internal"))
-        assertFalse(report.hasErrors)
-        assertEquals(1, report.warnings.size)
+        val report = RdmaRemovalPolicy.validate(c, "user_alice", setOf("a.Foo"), emptySet())
+        assertTrue(report.hasErrors)
+        assertTrue(report.errors.any { it.contains("a.Foo") })
+    }
+
+    @Test
+    fun `working R permits removal in every module without deprecation`() {
+        for (module in listOf("internal", "user_alice", "catalog")) {
+            val c = changelog(entry(1, module, change("a.Foo", ChangelogChangeKind.ADD)))
+            assertFalse(RdmaRemovalPolicy.validate(c, module, setOf("a.Foo"), setOf("a.Foo")).hasErrors)
+        }
     }
 
     @Test
@@ -90,25 +98,25 @@ class RdmaRemovalPolicyTest {
             entry(1, "internal", change("a.Foo", ChangelogChangeKind.ADD)),
             entry(2, "internal", change("a.Foo", ChangelogChangeKind.MODIFY, deprecated = true)),
         )
-        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.Foo"), setOf("internal"))
+        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.Foo"), emptySet())
         assertFalse(report.hasErrors)
-        assertEquals(emptyList(), report.warnings)
+        assertEquals(emptyList(), report.errors)
     }
 
     @Test
     fun `private helper removal is exempt`() {
         val c = changelog(entry(1, "internal", change("a.helper", ChangelogChangeKind.ADD, isRdma = false)))
-        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.helper"), setOf("internal"))
+        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.helper"), emptySet())
         assertFalse(report.hasErrors)
-        assertEquals(emptyList(), report.warnings)
+        assertEquals(emptyList(), report.errors)
     }
 
     @Test
     fun `class member removal is exempt when the class is the boundary`() {
         val c = changelog(entry(1, "internal", change("a.Foo.bar", ChangelogChangeKind.ADD, isRdma = true, symbolKind = RdmaSymbolKind.CLASS_METHOD)))
-        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.Foo.bar"), setOf("internal"))
+        val report = RdmaRemovalPolicy.validate(c, "internal", setOf("a.Foo.bar"), emptySet())
         assertFalse(report.hasErrors)
-        assertEquals(emptyList(), report.warnings)
+        assertEquals(emptyList(), report.errors)
     }
 
     @Test

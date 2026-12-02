@@ -48,6 +48,51 @@ class RdmaStoreTest {
         )
 
     @Test
+    fun `a reverse polyfill receives a forward dependency absent from the native host`() {
+        val store = RdmaStore(Changelog(h = 3, entries = listOf(
+            ChangelogEntry(1, now.toString(), "user_alice", listOf(ChangelogChange("a.old", ChangelogChangeKind.ADD, "old"))),
+            ChangelogEntry(2, now.toString(), "user_alice", listOf(ChangelogChange("a.old", ChangelogChangeKind.REMOVE))),
+            ChangelogEntry(4, now.toString(), "new_module", listOf(ChangelogChange("b.new", ChangelogChangeKind.ADD, "new"))),
+        )))
+        store.registerRelease(release("alice:counter", 1, 0, listOf("a.old")))
+        val root = PolyfillRef("root", 2, listOf("a.old"), dependencies = listOf("b.new"))
+        val reverse = mapOf("user_alice" to mapOf("" to listOf(root)))
+        store.setPolyfillIndex(PolyfillIndex(r = reverse))
+        val request = ResyncRequest("alice:counter", 1, 0, hostVersion = 3)
+        assertEquals(ResyncStatus.REFUSED, store.resync(request, now).status)
+        store.setPolyfillIndex(PolyfillIndex(r = reverse,
+            f = mapOf("new_module" to mapOf("3" to mapOf("" to PolyfillRef("forward", 4))))))
+        assertEquals(listOf("forward", "root"), store.resync(request, now).polyfills)
+    }
+
+    @Test
+    fun `R dependencies removed later are resolved transitively and stay live`() {
+        val store = RdmaStore(Changelog(h = 3, entries = listOf(
+            ChangelogEntry(1, now.toString(), "user_alice", listOf(
+                ChangelogChange("a.old", ChangelogChangeKind.ADD, "old"),
+                ChangelogChange("a.dependency", ChangelogChangeKind.ADD, "dependency"),
+            )),
+            ChangelogEntry(2, now.toString(), "user_alice", listOf(ChangelogChange("a.old", ChangelogChangeKind.REMOVE))),
+            ChangelogEntry(3, now.toString(), "user_alice", listOf(ChangelogChange("a.dependency", ChangelogChangeKind.REMOVE))),
+        )))
+        store.registerRelease(release("alice:counter", 1, 0, listOf("a.old")))
+        val root = PolyfillRef("root", 2, listOf("a.old"), dependencies = listOf("a.dependency"))
+        val dependency = PolyfillRef("dependency", 3, listOf("a.dependency"))
+        store.setPolyfillIndex(PolyfillIndex(r = mapOf("user_alice" to mapOf("" to listOf(root, dependency)))))
+        val oldHost = ResyncRequest("alice:counter", 1, 0, hostVersion = 2)
+        assertEquals(listOf("root"), store.resync(oldHost, now).polyfills)
+        store.resync(oldHost, now.plusSeconds(89L * 86400))
+        val newHost = oldHost.copy(hostVersion = 3)
+        assertEquals(listOf("dependency", "root"), store.resync(newHost, now.plusSeconds(91L * 86400)).polyfills)
+
+        store.setPolyfillIndex(PolyfillIndex(r = mapOf("user_alice" to mapOf("" to listOf(root)))))
+        val refused = store.resync(newHost, now.plusSeconds(91L * 86400))
+        assertEquals(PluginState.BROKEN, refused.state)
+        assertEquals(ResyncStatus.REFUSED, refused.status)
+        assertEquals(emptyList(), refused.polyfills)
+    }
+
+    @Test
     fun `resync updates to the newest compatible version`() {
         val store = RdmaStore()
         store.registerRelease(release("alice:counter", 1, 0, listOf("a.ok")))

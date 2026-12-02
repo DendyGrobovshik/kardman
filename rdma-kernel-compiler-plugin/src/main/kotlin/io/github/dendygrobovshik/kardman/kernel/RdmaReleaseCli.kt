@@ -43,9 +43,9 @@ import java.io.File
  * `rdma_sources.json` (source snapshot for `R` polyfills) are derived snapshots.
  *
  * Usage:
- *   static-release   <analysis.json> <versionsDir> <polyfillOutDir> <internalModules> [telemetryFile]
- *   dynamic-release  <analysis.json> <versionsDir> <polyfillOutDir> <internalModules> [telemetryFile]
- *   hotfix-release   <analysis.json> <versionsDir> <polyfillOutDir> <internalModules> [telemetryFile]
+ *   static-release   <analysis.json> <versionsDir> <polyfillOutDir> <legacyModulesIgnored> [telemetryFile]
+ *   dynamic-release  <analysis.json> <versionsDir> <polyfillOutDir> <legacyModulesIgnored> [telemetryFile]
+ *   hotfix-release   <analysis.json> <versionsDir> <polyfillOutDir> <legacyModulesIgnored> [telemetryFile]
  *   plugin-release   [--no-bump] <versionsDir> <plugin.json> (<generation> <bundlePath>)+
  *   publish-bundle   <versionsDir> <key> <bundleFile>
  *
@@ -90,19 +90,15 @@ object RdmaReleaseCli {
         val versionsDir = args.getOrNull(2)?.let(::File)
         if (command !in setOf("static-release", "dynamic-release", "hotfix-release") || analysisPath == null || versionsDir == null) {
             System.err.println(
-                "usage: (static-release|dynamic-release|hotfix-release) <analysis.json[,analysis.json]> <versionsDir> <workDir> <internalModules> [telemetryFile] [--dry-run]\n" +
+                "usage: (static-release|dynamic-release|hotfix-release) <analysis.json[,analysis.json]> <versionsDir> <workDir> <legacyModulesIgnored> [telemetryFile] [--dry-run]\n" +
                     "       commit-release <workDir> <versionsDir>",
             )
             kotlin.system.exitProcess(2)
         }
         val analysis = readAnalysis(analysisPath)
         val workDir = args.getOrNull(3)?.let { it.trim().takeIf(String::isNotEmpty)?.let(::File) } ?: File("build/rdma-release")
-        val internalModules = args.getOrNull(4)
-            ?.split(',')
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.toSet()
-            ?: setOf("internal")
+        // Positional slot 4 is reserved for compatibility with older release scripts.
+        // Module ownership no longer affects release validation.
         val telemetryFile = args.getOrNull(5)?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("--") }?.let(::File)
         val hostVersions = telemetryFile?.let(::readHostVersions).orEmpty()
         val config = RdmaToml.load(resolveRdmaConfigFile(args))
@@ -112,7 +108,6 @@ object RdmaReleaseCli {
             analysis = analysis,
             versionsDir = versionsDir,
             workDir = workDir,
-            internalModules = internalModules,
             hostVersions = hostVersions,
             oldestActiveKernel = config.kernel.oldestActiveKernel,
             generations = RdmaToolchain.liveGenerations(RdmaToolchain.read(versionsDir), config.toolchain.oldestActiveGeneration).map { it.g },
@@ -139,7 +134,6 @@ object RdmaReleaseCli {
         analysis: RdmaAnalysis,
         versionsDir: File,
         workDir: File,
-        internalModules: Set<String>,
         hostVersions: List<Int>,
         oldestActiveKernel: Int?,
         generations: List<String>,
@@ -164,21 +158,20 @@ object RdmaReleaseCli {
         }
 
         val problems = signatureErrors(analysis, versionsDir, changelog.entries.any { it.module == module }).toMutableList()
-        val reverse = RdmaRemovalPolicy.removedBoundaries(changelog, module,
-            changes.filter { it.kind == ChangelogChangeKind.REMOVE }.map { it.fqn }.toSet())
-            .filter { !it.deprecated && it.symbolKind in setOf(RdmaSymbolKind.CLASS, RdmaSymbolKind.TOP_LEVEL_FUNCTION) }
-        if (reverse.isNotEmpty() && module !in internalModules) {
-            val snapshot = RdmaSourceSnapshot.read(module, versionsDir)
-            val manual = analysis.polyfills.map { it.target }.toSet()
-            for (symbol in reverse) {
-                if (symbol.symbolKind == RdmaSymbolKind.TOP_LEVEL_FUNCTION && symbol.fqn !in snapshot.sources && symbol.fqn !in manual) {
-                    problems += "${symbol.fqn} cannot be restored by R: missing source snapshot and no manual polyfill"
-                }
+        val removed = changes.filter { it.kind == ChangelogChangeKind.REMOVE }.map { it.fqn }.toSet()
+        val snapshot = RdmaSourceSnapshot.read(module, versionsDir)
+        val reverse = RdmaReversePolyfills.plan(analysis,
+            RdmaRemovalPolicy.removedBoundaries(changelog, module, removed), snapshot)
+        problems += reverse.errors
+        problems += RdmaRemovalPolicy.validate(changelog, module, removed, reverse.symbols).errors
+        val unRestored = removed - reverse.symbols
+        for (ref in RdmaPolyfillIndex.read(versionsDir).r.values.flatMap { it.values }.flatten()) {
+            for (dependency in ref.dependencies.filter { it in unRestored }) {
+                problems += "$dependency is required by retained R ${ref.hash}; keep its API or provide a working R before removal"
             }
         }
         problems += removedClassMemberErrors(analysis, versionsDir)
         if (changes.isNotEmpty()) {
-            problems += removalErrors(changelog, analysis, changes, internalModules, versionsDir)
             problems += gateErrors(pending, analysis, hotfix, RdmaReleaseGates.minHostOf(RdmaFloor.compute(changelog, analysis)))
         }
 
@@ -234,7 +227,12 @@ object RdmaReleaseCli {
             ReleaseFPlan(state, g.hosts, dir.path)
         }
         val rDir = File(workDir, "R")
-        if (changes.isNotEmpty()) checkRemoval(changelog, analysis, changes, internalModules, rDir, versionsDir)
+        if (reverse.symbols.isNotEmpty()) {
+            rDir.mkdirs()
+            for (file in RdmaPolyfillMaterializer.materializeReverse(reverse, snapshot, analysis)) {
+                File(rDir, file.name).writeText(file.content)
+            }
+        }
         if (changes.isNotEmpty()) {
             gate(pending, analysis, hostVersions, hotfix = false, RdmaReleaseGates.minHostOf(RdmaFloor.compute(changelog, analysis)), oldestActiveKernel)
         }
@@ -247,7 +245,8 @@ object RdmaReleaseCli {
             version = RdmaChangelog.latestVersion(pending),
             generations = generations.ifEmpty { listOf("") },
             f = fPlans,
-            rSymbols = reverse.map { it.fqn },
+            rSymbols = reverse.symbols.sorted(),
+            rDependencies = reverse.dependencies.sorted(),
             rDir = rDir.takeIf { d -> d.listFiles { f -> f.extension == "kt" }?.isNotEmpty() == true }?.path,
         )
         File(workDir, "plan.json").writeText(prettyJson.encodeToString(ReleasePlan.serializer(), plan))
@@ -292,7 +291,7 @@ object RdmaReleaseCli {
             val bytes = bundle.readBytes()
             val hash = RdmaContentHasher.sha256Bytes(bytes)
             RdmaBundleFiles.publish(versionsDir, hash, bytes)
-            index = RdmaPolyfillIndex.addR(index, plan.module, g, PolyfillRef(hash, plan.version, plan.rSymbols))
+            index = RdmaPolyfillIndex.addR(index, plan.module, g, PolyfillRef(hash, plan.version, plan.rSymbols, plan.rDependencies))
             println("  R gen $label  built-ok  $hash")
         }
         RdmaPolyfillIndex.write(versionsDir, index)
@@ -504,53 +503,6 @@ object RdmaReleaseCli {
         }
     }
 
-    /**
-     * Validates removals against `@Deprecated` (§7.1) and materializes `R` polyfills from the
-     * previous source snapshot for non-deprecated removed `@RDMA` top-level functions.
-     */
-    private fun checkRemoval(
-        changelog: Changelog,
-        analysis: RdmaAnalysis,
-        changes: List<ChangelogChange>,
-        internalModules: Set<String>,
-        polyfillOutDir: File,
-        versionsDir: File,
-    ) {
-        val removed = changes.filter { it.kind == ChangelogChangeKind.REMOVE }.map { it.fqn }.toSet()
-        if (removed.isEmpty()) return
-
-        val report = RdmaRemovalPolicy.validate(changelog, analysis.moduleId, removed, internalModules)
-        for (e in report.errors) System.err.println("ERROR: $e")
-        for (w in report.warnings) System.err.println("WARNING: $w")
-        if (report.hasErrors) {
-            System.err.println("Release rejected: removal without a prior @Deprecated period in an internal module.")
-            kotlin.system.exitProcess(1)
-        }
-
-        val boundaries = RdmaRemovalPolicy.removedBoundaries(changelog, analysis.moduleId, removed)
-        val rFunctions = boundaries
-            .filter { it.symbolKind == RdmaSymbolKind.TOP_LEVEL_FUNCTION && !it.deprecated }
-            .map { it.fqn }
-        val rClasses = boundaries
-            .filter { it.symbolKind == RdmaSymbolKind.CLASS && !it.deprecated }
-            .map { it.fqn }
-
-        if (rFunctions.isNotEmpty() || rClasses.isNotEmpty()) {
-            val snapshot = RdmaSourceSnapshot.read(analysis.moduleId, versionsDir)
-            polyfillOutDir.mkdirs()
-
-            val files = RdmaPolyfillMaterializer.materializeRemoved(analysis, rFunctions, snapshot, rClasses)
-            if (files.isEmpty()) {
-                System.err.println("WARNING: no source snapshot found to materialize R polyfills for: ${(rFunctions + rClasses).joinToString()}")
-            }
-            for (file in files) {
-                val target = File(polyfillOutDir, file.name)
-                target.writeText(file.content)
-                println("Wrote ${target.path}")
-            }
-        }
-    }
-
     private fun writeSnapshots(changelog: Changelog, analysis: RdmaAnalysis, versionsDir: File) {
         val floors = RdmaFloor.compute(changelog, analysis)
         val floorLines = floors.entries
@@ -657,27 +609,6 @@ object RdmaReleaseCli {
             val current = declaration.classPolyfill?.api ?: return@flatMap emptyList()
             val old = previous[declaration.fqn]?.api ?: return@flatMap emptyList()
             RdmaRemovalPolicy.removedClassMembers(old, current)
-        }
-    }
-
-    /** Removal without a prior `@Deprecated` period in an internal module (§7.1). */
-    private fun removalErrors(changelog: Changelog, analysis: RdmaAnalysis, changes: List<ChangelogChange>, internalModules: Set<String>, versionsDir: File): List<String> {
-        val removed = changes.filter { it.kind == ChangelogChangeKind.REMOVE }.map { it.fqn }.toSet()
-        if (removed.isEmpty()) return emptyList()
-        val errors = RdmaRemovalPolicy.validate(changelog, analysis.moduleId, removed, internalModules).errors
-        if (errors.isNotEmpty()) return errors
-        val removedClasses = RdmaRemovalPolicy.removedBoundaries(changelog, analysis.moduleId, removed)
-            .filter { it.symbolKind == RdmaSymbolKind.CLASS && !it.deprecated }
-        if (removedClasses.isEmpty()) return errors
-        val snapshot = RdmaSourceSnapshot.read(analysis.moduleId, versionsDir)
-        return errors + removedClasses.mapNotNull { change ->
-            val shape = snapshot.classPolyfills[change.fqn]
-            val reason = when {
-                shape == null -> "missing class ABI in the source snapshot"
-                change.fqn !in snapshot.sources -> "missing class source in the snapshot"
-                else -> shape.blocker
-            }
-            reason?.let { "${change.fqn} cannot be restored by R: $it. Deprecate the class and migrate callers before removal." }
         }
     }
 

@@ -57,7 +57,13 @@ object RdmaAnalysisMerge {
             moduleId = module,
             declarations = declarations,
             uses = analyses.flatMap { it.uses }.distinct(),
-            polyfills = analyses.flatMap { it.polyfills }.distinctBy { it.target },
+            polyfills = analyses.flatMap { it.polyfills }.groupBy { it.target }.values.map { variants ->
+                val base = variants.first()
+                base.copy(implementation = base.implementation?.copy(
+                    emulatable = variants.all { it.implementation?.emulatable == true },
+                    nativeRefs = variants.flatMap { it.implementation?.nativeRefs.orEmpty() }.distinct().sorted(),
+                ))
+            },
             bridgeFunctions = analyses.flatMap { it.bridgeFunctions }.distinctBy { it.fqn },
         )
     }

@@ -24,6 +24,8 @@ data class PolyfillRef(
     val version: Int,
     /** Public symbols actually restored by this R bundle. */
     val symbols: List<String> = emptyList(),
+    /** API used by the restored implementation, including dependencies removed later. */
+    val dependencies: List<String> = emptyList(),
 )
 
 /**
@@ -67,4 +69,5 @@ data class ReleasePlan(
     val rDir: String? = null,
     val analysisHash: String = "",
     val rSymbols: List<String> = emptyList(),
+    val rDependencies: List<String> = emptyList(),
 )

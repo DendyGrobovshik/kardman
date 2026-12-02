@@ -18,7 +18,7 @@ set -euo pipefail
 # The changelog writer is CI only, never a developer.
 #
 # Usage:
-#   scripts/release.sh <command> <analysis.json[,analysis.json]> <versionsDir> [workDir] [internalModules] [telemetryFile]
+#   scripts/release.sh <command> <analysis.json[,analysis.json]> <versionsDir> [workDir] [reserved] [telemetryFile]
 #
 #   command ∈ static-release | dynamic-release | hotfix-release
 #   DRY_RUN=1   run the checks, print what would ship, write nothing.
@@ -30,11 +30,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/android-sdk.sh"
 ensure_android_sdk "$ROOT_DIR" || exit 1
 
-COMMAND="${1:?usage: release.sh <command> <analysis.json[,analysis.json]> <versionsDir> [workDir] [internalModules] [telemetryFile]}"
+COMMAND="${1:?usage: release.sh <command> <analysis.json[,analysis.json]> <versionsDir> [workDir] [reserved] [telemetryFile]}"
 ANALYSIS_JSON="${2:?}"
 VERSIONS_DIR="${3:?}"
 WORK_DIR="${4:-$ROOT_DIR/build/rdma-release}"
-INTERNAL_MODULES="${5:-internal}"
+# Argument 5 is reserved for older callers. Removal rules are the same in every module.
 TELEMETRY="${6:-}"
 DRY_RUN="${DRY_RUN:-0}"
 HERMESC="${HERMESC:-$ROOT_DIR/third_party/bin/hermesc}"
@@ -125,7 +125,6 @@ cd "$ROOT_DIR"
   -PanalysisJson="$ANALYSIS_JSON" \
   -PversionsDir="$VERSIONS_DIR" \
   -PpolyfillOutDir="$WORK_DIR" \
-  -PinternalModules="$INTERNAL_MODULES" \
   -PtelemetryFile="$TELEMETRY" \
   -PdryRun="$([ "$DRY_RUN" = 1 ] && echo true || echo false)"
 [ "$DRY_RUN" = 1 ] && exit 0

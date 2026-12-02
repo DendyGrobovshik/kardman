@@ -378,11 +378,19 @@ object RdmaSymbolIndexer {
                 if (end < start) return
                 val fqn = decl.fqNameWhenAvailable?.asString() ?: decl.name.asString()
                 // A `@Polyfill` function is not public API: it is recorded for the materializer
-                // but excluded from the hashed declarations and the usage graph (§6.3).
+                // but excluded from the hashed declarations. Its proof and uses are saved for R.
                 if (!memberOfClass) {
                     val target = (decl.getAnnotation(POLYFILL_ANNOTATION)?.arguments?.firstOrNull() as? IrConst)?.value as? String
                     if (target != null) {
-                        polyfills += RdmaPolyfill(target, fqn, RdmaSourceRange(path, start, end))
+                        val range = RdmaSourceRange(path, start, end)
+                        val refs = nativeRefs(decl)
+                        polyfills += RdmaPolyfill(target, fqn, range, RdmaDeclaration(
+                            fqn, RdmaSymbolKind.TOP_LEVEL_FUNCTION,
+                            RdmaContentHasher.sha256(text.substring(start, end)), false, range,
+                            emulatable = emulatableOf(decl, refs), nativeRefs = refs,
+                            signature = signatureOf(decl.parameters.filter { it.kind == IrParameterKind.Regular }, text),
+                        ))
+                        irToNode[decl] = fqn
                         return
                     }
                 }
