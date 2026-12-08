@@ -308,20 +308,15 @@ suspend inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} = ${
                 val js = RdmaBridgeNames.function(f.name)
                 abi += abiSig(js, params.size)
                 val call = "RdmaAbi.$js(${args(params)})"
-                // The collection classifiers must be installed before a value crosses;
-                // a plain function may run before `registerComponent` (e.g. from `main`).
-                val install = "$pluginPackage.rdmaListKindInstalled"
                 if (ret.type is RdmaType.UnitType) {
                     """
 inline fun ${f.name}(${decls(params, inlineFn = true)}) {
-    $install
     $call
 }
 """
                 } else {
                     """
 inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} {
-    $install
     return ${fromAbi(call, ret)}
 }
 """

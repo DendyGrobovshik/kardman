@@ -72,16 +72,16 @@ import org.jetbrains.kotlin.name.FqName
  *  - records the kernel symbols the plugin uses (`plugin.json`),
  *  - rejects constructs that cannot work across the boundary.
  */
-class RdmaPluginAdditionalCheckersExtension(session: FirSession, composeOnly: Boolean = false) : FirAdditionalCheckersExtension(session) {
+class RdmaPluginAdditionalCheckersExtension(session: FirSession, polyfill: Boolean = false) : FirAdditionalCheckersExtension(session) {
 
     override val declarationCheckers: DeclarationCheckers = object : DeclarationCheckers() {
         override val fileCheckers = setOf(RdmaPluginFileChecker, RdmaPluginComposeImportChecker)
-        override val regularClassCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginRegularClassChecker)
-        override val basicDeclarationCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginRdmaAnnotationChecker)
+        override val regularClassCheckers = if (polyfill) emptySet() else setOf(RdmaPluginRegularClassChecker)
+        override val basicDeclarationCheckers = if (polyfill) emptySet() else setOf(RdmaPluginRdmaAnnotationChecker)
     }
 
     override val expressionCheckers: ExpressionCheckers = object : ExpressionCheckers() {
-        override val functionCallCheckers = if (composeOnly) setOf(
+        override val functionCallCheckers = if (polyfill) setOf(
             RdmaPluginComposeEntryCallChecker, RdmaPluginComposeCallChecker,
             RdmaPluginEnumFunctionChecker, RdmaPluginReifiedKernelTypeChecker,
         ) else setOf(
@@ -91,8 +91,8 @@ class RdmaPluginAdditionalCheckersExtension(session: FirSession, composeOnly: Bo
             RdmaPluginEnumFunctionChecker,
             RdmaPluginReifiedKernelTypeChecker,
         )
-        override val propertyAccessExpressionCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginPropertyAccessChecker)
-        override val variableAssignmentCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginVariableAssignmentChecker)
+        override val propertyAccessExpressionCheckers = if (polyfill) emptySet() else setOf(RdmaPluginPropertyAccessChecker)
+        override val variableAssignmentCheckers = if (polyfill) emptySet() else setOf(RdmaPluginVariableAssignmentChecker)
         override val typeOperatorCallCheckers = setOf(RdmaPluginTypeOperatorChecker)
         override val whenExpressionCheckers = setOf(RdmaPluginEnumWhenChecker)
     }

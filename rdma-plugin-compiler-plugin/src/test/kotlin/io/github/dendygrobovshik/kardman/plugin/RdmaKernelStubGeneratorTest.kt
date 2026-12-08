@@ -117,7 +117,7 @@ class RdmaKernelStubGeneratorTest {
             "inline fun httpGet(url: kotlin.String, noinline onOk: ((com.k.Response) -> kotlin.Unit), " +
                 "retries: kotlin.Int = js(\"undefined\")): kotlin.collections.List<kotlin.Int> {",
         )
-        assertContains(src, "    com.p.rdmaListKindInstalled\n")
+        assertFalse(src.contains("com.p.rdmaListKindInstalled"), "bridge helpers initialize once at bundle load")
         assertContains(
             src,
             "return RdmaAbi.httpGet(url, RdmaHostAbi.registerBlock(onOk, \"alice:counter\"), retries)" +

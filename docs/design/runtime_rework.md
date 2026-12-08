@@ -586,9 +586,21 @@ format changes in lockstep. This also removes duplicated type handling in
 
 ### 5.6 Polyfills
 
-The materializer emits polyfills against the same stubs instead of the `dynamic`
-`external object RDMA` (`RdmaPolyfillMaterializer.dynamicSignature`), so polyfill code
-is typed exactly like plugin code. Polyfills for classes remain out of scope.
+Every F/R compiles against the same typed kernel stubs and runtime helpers as plugin
+code, including bundles without Compose. After subgraph selection, the materializer
+copies the selected implementations and runtime-local closure, generates external API
+stubs and registrations, and passes the result through shared FIR source preparation,
+Kotlin/JS with the Compose compiler, and optimized Hermes compilation. R uses saved
+source snapshots. Native compilation artifacts are not decompiled into polyfills.
+
+The source-preparation pass does not turn copied implementations into plugin-owned
+declarations: plugin metadata/subclass lowering is specific to plugins. Boundary type
+checks and supported Compose operations are shared. Whole-class replacements retain
+the restrictions in §6.5; there is no separate untyped compilation path.
+
+The generated bridge installs collection/Long helpers eagerly at bundle load, retained
+under Kotlin/JS DCE by an exported initializer. Ordinary typed stubs do not invoke a
+lazy-initialization getter on every call. This is shared by plugins and F/R.
 
 ### 5.7 Compatibility of stage 3
 

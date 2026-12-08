@@ -28,17 +28,12 @@ import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaClassPolyfill
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
-import io.github.dendygrobovshik.kardman.types.RdmaPolyfillCallable
 import io.github.dendygrobovshik.kardman.types.RdmaSourceRange
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
-import org.jetbrains.kotlin.cli.common.ExitCode
-import org.jetbrains.kotlin.cli.js.K2JSCompiler
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.PrintStream
 import kotlin.test.assertEquals
 
 class RdmaPolyfillRuntimeTest {
@@ -61,7 +56,7 @@ class RdmaPolyfillRuntimeTest {
             source(dir, "shop.kt", "package shop\nimport a.price as first", "fun total() = first() + b.price()", "shop.total"),
             source(dir, "price.kt", "package a", "fun price() = 10", "a.price"),
         )
-        val external = listOf("a.price", "b.price", "shop.total").map { RdmaPolyfillCallable(it, resultType = "kotlin.Int") }
+        val external = listOf("a.price", "b.price", "shop.total").map { intPolyfillCallable(it) }
         val analysis = RdmaAnalysis("kernel", decls, bridgeFunctions = external)
         val entries = decls.map { it.fqn }.toSet()
         RdmaSourceSnapshot.write(analysis, dir)
@@ -109,7 +104,7 @@ class RdmaPolyfillRuntimeTest {
             val extra = source(dir, "extra.kt", "package b", "fun extra() = $value", "b.extra")
             val declarations = if (includePrice) listOf(price, extra) else listOf(extra)
             val names = declarations.map { it.fqn }.toSet()
-            val analysis = RdmaAnalysis("shop", declarations, bridgeFunctions = names.map { RdmaPolyfillCallable(it, resultType = "kotlin.Int") })
+            val analysis = RdmaAnalysis("shop", declarations, bridgeFunctions = names.map { intPolyfillCallable(it) })
             return compile(File(dir, folder).apply { mkdir() },
                 RdmaPolyfillMaterializer.materialize(analysis, PolyfillResult(names, names)))
         }
@@ -158,17 +153,7 @@ class RdmaPolyfillRuntimeTest {
     }
 
     private fun compile(dir: File, sources: List<PolyfillSourceFile>): File {
-        val paths = sources.map { File(dir, it.name).apply { writeText(it.content) }.path }
-        val stdlib = requireNotNull(System.getProperty("rdma.test.jsStdlib"))
-        fun compileStage(vararg args: String) {
-            val diagnostics = ByteArrayOutputStream()
-            val exit = PrintStream(diagnostics).use { K2JSCompiler().exec(it, "-libraries", stdlib, "-ir-output-name", "bundle", *args) }
-            assertEquals(ExitCode.OK, exit, diagnostics.toString())
-        }
-        val klibs = File(dir, "klibs")
-        val js = File(dir, "js")
-        compileStage("-Xir-produce-klib-file", "-ir-output-dir", klibs.path, *paths.toTypedArray())
-        compileStage("-Xir-produce-js", "-ir-output-dir", js.path, "-Xinclude=${File(klibs, "bundle.klib")}", "-main", "call", "-Xir-dce")
-        return File(js, "bundle.js")
+        sources.forEach { File(dir, it.name).writeText(it.content) }
+        return compilePolyfill(dir)
     }
 }

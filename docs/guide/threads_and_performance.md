@@ -213,3 +213,31 @@ The runner clears the dedicated Android stand app and creates/removes a temporar
 iOS simulator. It preserves per-launch logs, raw measurements and a summary. Use
 `--pairs N` and `--spin 0 50` to repeat a specific comparison. It does not infer a
 pass/fail threshold from emulator timings.
+
+## Shared F/R compilation check (2026-12-08)
+
+All F/R now use the plugin's typed stubs and source preparation. Bridge value helpers
+initialize once at bundle load; ordinary stubs no longer call their lazy getter on
+every invocation. Inspection of optimized HBC for the stand's `recordComposableProbe`
+calls confirms direct package lookup and `Call2`, without the previous helper `Call1`.
+This is an instruction check, not a new timing benchmark or a universal performance
+guarantee. Native dispatch and the UI rendezvous are unchanged.
+
+The shared helpers add bundle code to paths that previously did not include them
+(gzip figures use level 9):
+
+| Stand F bundle | Before | After | Before gzip | After gzip |
+|---|---:|---:|---:|---:|
+| Suspend replacement | 51,188 B | 70,147 B | 18,182 B | 26,703 B |
+| Composable replacement | 52,383 B | 51,830 B | 24,706 B | 24,426 B |
+
+These are complete fixture bundles, not a per-call byte cost. The Compose path already
+included shared helpers. Kernel state placement, release compatibility rules and the
+native bridge protocol are unaffected by this compilation change.
+
+The stand also exposed an existing iOS limitation: outside composition state writes
+are queued to the main thread. A read-after-write probe on the unchanged native host
+and old plugin observed a stale value in 100/100 attempts. This is separate
+from compilation. The skipping test assigns parent ticks explicitly and awaits each
+recomposition, so it checks five real updates without relying on synchronous state
+readback. The state semantics gap remains open; see [limitations.md](limitations.md#plugin-code).

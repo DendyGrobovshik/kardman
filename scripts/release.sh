@@ -71,15 +71,12 @@ PYLIB
     scratch="$(mktemp -d)"
     mkdir -p "$scratch/src"
     cp "${sources[@]}" "$scratch/src/"
-    local polyfill_plugins='id("org.jetbrains.kotlin.multiplatform") version "'"$KOTLIN_VERSION"'"'
-    if [ -f "$dir/polyfill-api.json" ]; then
-        "$ROOT_DIR/gradlew" -p "$ROOT_DIR" :rdma-plugin-compiler-plugin:preparePolyfill -PpolyfillDir="$dir" --console=plain
-        # Keep only the prepared files: originals have not had state/effect calls rewritten.
-        rm -rf "$scratch/src"
-        mkdir -p "$scratch/src"
-        cp "$dir/prepared/"*.kt "$scratch/src/"
-        polyfill_plugins="$polyfill_plugins; id(\"org.jetbrains.kotlin.plugin.compose\") version \"$KOTLIN_VERSION\""
-    fi
+    "$ROOT_DIR/gradlew" -p "$ROOT_DIR" :rdma-plugin-compiler-plugin:preparePolyfill -PpolyfillDir="$dir" --console=plain
+    # Every F/R uses the shared source checks and rewrites, whether or not it has Compose.
+    rm -rf "$scratch/src"
+    mkdir -p "$scratch/src"
+    cp "$dir/prepared/"*.kt "$scratch/src/"
+    local polyfill_plugins='id("org.jetbrains.kotlin.multiplatform") version "'"$KOTLIN_VERSION"'"; id("org.jetbrains.kotlin.plugin.compose") version "'"$KOTLIN_VERSION"'"'
 
     cat > "$scratch/settings.gradle.kts" <<EOF
 pluginManagement { repositories { mavenLocal(); mavenCentral(); google(); gradlePluginPortal() } }

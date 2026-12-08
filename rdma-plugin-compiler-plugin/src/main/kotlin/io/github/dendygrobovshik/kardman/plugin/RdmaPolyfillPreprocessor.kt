@@ -20,7 +20,7 @@ import org.jetbrains.kotlin.cli.js.K2JSCompiler
 import org.jetbrains.kotlin.cli.common.ExitCode
 import kotlinx.serialization.json.Json
 
-/** Uses the same FIR checks/rewrites as plugins before Compose lowering. */
+/** Prepares every F/R with the shared guest FIR checks/rewrites before Compose lowering. */
 object RdmaPolyfillPreprocessor {
     @JvmStatic fun main(args: Array<String>) {
         val dir = File(args[0]).canonicalFile
@@ -41,7 +41,7 @@ object RdmaPolyfillPreprocessor {
             "-P", "plugin:rdma-plugin-compiler-plugin:pluginPackage=io.github.kardman.polyfill.bridge",
             "-P", "plugin:rdma-plugin-compiler-plugin:rdmaManifest=${File(dir, "polyfill-api.json").path}")
         val status = K2JSCompiler().exec(System.err, *(options + sources.map { it.path }).toTypedArray())
-        check(status == ExitCode.OK) { "Compose polyfill source preparation failed: $status" }
+        check(status == ExitCode.OK) { "Polyfill source preparation failed: $status" }
         sources.filter { RdmaPluginTransformState.isGeneratedSource(it.path) }.forEach { it.copyTo(File(prepared, it.name), overwrite = true) }
     }
 }

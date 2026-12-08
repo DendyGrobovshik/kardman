@@ -26,7 +26,6 @@ import io.github.dendygrobovshik.kardman.types.RdmaSymbolSources
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import org.jetbrains.kotlin.cli.common.ExitCode
-import org.jetbrains.kotlin.cli.js.K2JSCompiler
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
 import org.junit.Rule
 import org.junit.Test
@@ -57,7 +56,7 @@ class RdmaUniformRemovalReleaseTest {
             assertEquals(before, fixture.changelog.readText())
             val sources = File(plan.rDir!!).listFiles()!!.filter { it.extension == "kt" }
             assertContains(sources.joinToString("\n") { it.readText() }, "fun hidden")
-            val js = compileJs(File(fixture.dir, "js"), sources)
+            val js = compilePolyfill(File(plan.rDir!!))
             val driver = File(fixture.dir, "verify.js").apply { writeText("""
                 const vm = require('node:vm'), fs = require('node:fs'), assert = require('node:assert/strict');
                 const ctx = {RDMA:{installSlot(){}}, RDMA_shop:{current:()=>7}};
@@ -135,7 +134,7 @@ class RdmaUniformRemovalReleaseTest {
             fixture.cli(0, "static-release", fixture.manifest.path, fixture.versions.path, planDir.path)
             val plan = Json.decodeFromString<ReleasePlan>(File(planDir, "plan.json").readText())
             assertEquals(if (saved) listOf("shop.legacy", "shop.nativeOld") else listOf("shop.nativeOld"), plan.rSymbols)
-            val js = compileJs(File(fixture.dir, "manual-js"), File(plan.rDir!!).listFiles()!!.filter { it.extension == "kt" })
+            val js = compilePolyfill(File(plan.rDir!!))
             val driver = File(fixture.dir, "verify.js").apply { writeText("""
                 const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
                 const ctx={RDMA:{}};
@@ -205,23 +204,6 @@ class RdmaUniformRemovalReleaseTest {
             assertEquals(expected, process.waitFor(), message)
             return message
         }
-    }
-
-    private fun compileJs(dir: File, sources: List<File>): File {
-        dir.mkdirs()
-        val stdlib = requireNotNull(System.getProperty("rdma.test.jsStdlib"))
-        fun stage(vararg args: String) {
-            val diagnostics = ByteArrayOutputStream()
-            val result = PrintStream(diagnostics).use {
-                K2JSCompiler().exec(it, "-libraries", stdlib, "-ir-output-name", "bundle", *args)
-            }
-            assertEquals(ExitCode.OK, result, diagnostics.toString())
-        }
-        val klib = File(dir.canonicalFile, "klib")
-        val js = File(dir.canonicalFile, "js")
-        stage("-Xir-produce-klib-file", "-ir-output-dir", klib.path, *sources.map { it.path }.toTypedArray())
-        stage("-Xir-produce-js", "-ir-output-dir", js.path, "-Xinclude=${File(klib, "bundle.klib")}", "-main", "call", "-Xir-dce")
-        return File(js, "bundle.js")
     }
 
     private fun location(type: Class<*>): String = File(type.protectionDomain.codeSource.location.toURI()).absolutePath

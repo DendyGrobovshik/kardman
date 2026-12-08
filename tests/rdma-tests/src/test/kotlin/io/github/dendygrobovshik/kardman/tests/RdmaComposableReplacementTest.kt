@@ -21,7 +21,6 @@ import io.github.dendygrobovshik.kardman.plugin.RdmaPolyfillPreprocessor
 import kotlinx.serialization.json.*
 import org.jetbrains.kotlin.cli.common.ExitCode
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
-import org.jetbrains.kotlin.cli.js.K2JSCompiler
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -164,6 +163,54 @@ class RdmaComposableReplacementTest {
         assertEquals(0, proc.waitFor(), text)
     }
 
+    @Test fun `non-Compose F and retained R use typed collections and their private closure`() {
+        fun source(value: Int) = """
+            @RDMA fun numbers(): List<Long> = listOf(9007199254740993L, ${value}L)
+            @RDMA fun labels(): Map<String, String> = mapOf("name" to "v$value")
+            @RDMA fun summary(): String = format(numbers(), labels()) + ":$value"
+            private fun format(values: List<Long>, labels: Map<String, String>) = Formatter().render(values, labels)
+            private class Formatter {
+                fun render(values: List<Long>, labels: Map<String, String>) =
+                    values.map { it + 1L }.joinToString() + ":" + labels.getValue("name")
+            }
+        """.trimIndent()
+        val versions = tmp.newFolder()
+        val (_, before) = analyze(source(1))
+        val baseline = tmp.newFolder()
+        cli(0, "static-release", before.path, versions.path, baseline.path)
+        cli(0, "commit-release", baseline.path, versions.path)
+        val (_, after) = analyze(source(2))
+        val forward = tmp.newFolder()
+        cli(0, "dynamic-release", after.path, versions.path, forward.path)
+        val first = compile(forward)
+        cli(0, "commit-release", forward.path, versions.path)
+        // R must restore summary and its private closure while following the current
+        // public numbers/labels boundaries, not snapshotting those implementations.
+        val (_, removed) = analyze(source(3).replace("@RDMA fun summary(): String = format(numbers(), labels()) + \":3\"", ""))
+        val removal = tmp.newFolder()
+        cli(0, "static-release", removed.path, versions.path, removal.path)
+        val plan = json.parseToJsonElement(File(removal, "plan.json").readText()).jsonObject
+        val current = compile(File(plan.getValue("f").jsonArray.single().jsonObject.getValue("dir").jsonPrimitive.content))
+        val restored = compile(File(plan.getValue("rDir").jsonPrimitive.content))
+        val driver = tmp.newFile("typed-collections.js").apply { writeText("""
+            const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
+            const api={}, slots=new Map();
+            const ctx=vm.createContext({RDMA_shop:api,RDMA:{installSlot(k,fn){if(fn)slots.set(k,fn);else slots.delete(k);}}});
+            function load(path){vm.runInContext(fs.readFileSync(path,'utf8'),ctx);}
+            load(process.argv[2]);
+            assert.equal(typeof ctx.RDMA.listKind,'function');
+            assert.equal(typeof ctx.RDMA.longToParts,'function');
+            const retained=api.summary;
+            assert.equal(retained(),'9007199254740994, 3:v2:2');
+            load(process.argv[3]); load(process.argv[4]);
+            assert.equal(retained(),'9007199254740994, 4:v3:2');
+            assert.equal(api.summary(),'9007199254740994, 4:v3:2');
+        """.trimIndent()) }
+        val proc = ProcessBuilder("node", driver.path, first.path, current.path, restored.path).redirectErrorStream(true).start()
+        val text = proc.inputStream.bufferedReader().use { it.readText() }
+        assertEquals(0, proc.waitFor(), text)
+    }
+
     @Test fun `SDK upgrades distinguish identical sources with different native Compose bridges`() {
         val versions = tmp.newFolder()
         val (_, before) = analyze("@RDMA @Composable fun price(n: Int): Int = n + 1")
@@ -221,7 +268,7 @@ class RdmaComposableReplacementTest {
         val error = assertFailsWith<IllegalStateException> {
             RdmaPolyfillPreprocessor.main(arrayOf(dir.path, System.getProperty("rdma.test.jsLibraries"), location(RdmaPolyfillPreprocessor::class.java)))
         }
-        assertContains(error.message!!, "Compose polyfill source preparation failed")
+        assertContains(error.message!!, "Polyfill source preparation failed")
     }
 
     @Test fun `native Compose slots forward all changed masks before entering original groups`() {
@@ -269,21 +316,6 @@ class RdmaComposableReplacementTest {
         }
     }
 
-    private fun compile(input: File): File {
-        val dir = (if (File(input, "polyfill-api.json").isFile) input else input.walkTopDown().single { it.name == "polyfill-api.json" }.parentFile).canonicalFile
-        RdmaPolyfillPreprocessor.main(arrayOf(dir.path, System.getProperty("rdma.test.jsLibraries"), location(RdmaPolyfillPreprocessor::class.java)))
-        val libraries = json.decodeFromString<List<String>>(File(System.getProperty("rdma.test.jsLibraries")).readText()).joinToString(File.pathSeparator)
-        val sources = File(dir, "prepared").listFiles()!!.filter { it.extension == "kt" }.map { it.path }
-        fun stage(vararg args: String) {
-            val output = ByteArrayOutputStream()
-            val include = args.firstOrNull { it.startsWith("-Xinclude=") }?.substringAfter('=')
-            val deps = libraries + if (include == null) "" else File.pathSeparator + include
-            val status = PrintStream(output).use { K2JSCompiler().exec(it, "-libraries", deps, "-ir-output-name", "bundle", "-Xplugin=$compose", *args) }
-            assertEquals(ExitCode.OK, status, output.toString())
-        }
-        stage("-Xir-produce-klib-file", "-ir-output-dir", File(dir, "klib").path, *sources.toTypedArray())
-        stage("-Xir-produce-js", "-ir-output-dir", File(dir, "js").path, "-Xinclude=${File(dir, "klib/bundle.klib")}", "-main", "call", "-Xir-dce")
-        return File(dir, "js/bundle.js")
-    }
+    private fun compile(input: File): File = compilePolyfill(input)
     private fun location(type: Class<*>) = File(type.protectionDomain.codeSource.location.toURI()).path
 }

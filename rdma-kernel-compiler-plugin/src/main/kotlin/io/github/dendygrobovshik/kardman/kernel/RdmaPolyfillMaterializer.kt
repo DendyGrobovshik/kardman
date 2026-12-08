@@ -72,7 +72,10 @@ object RdmaPolyfillMaterializer {
         return render(sources, analysis.bridgeFunctions, analysis.moduleId, analysis.bridgeApi)
     }
 
-    fun resetForward(module: String): List<PolyfillSourceFile> = listOf(forwardMain(module, "native", emptyList(), emptyList()))
+    fun resetForward(module: String): List<PolyfillSourceFile> = listOf(
+        forwardMain(module, "native", emptyList(), emptyList()),
+        PolyfillSourceFile("polyfill-api.json", Json.encodeToString(RdmaManifest.serializer(), RdmaManifest())),
+    )
 
     internal fun materializeReverse(
         plan: RdmaReversePolyfills.Plan, snapshot: RdmaSymbolSources, current: RdmaAnalysis,
@@ -132,13 +135,9 @@ object RdmaPolyfillMaterializer {
         return Source(range.file, extractHeader(text), body, fqn, export)
     }
 
-    private fun callableByNameForCompose(functions: List<RdmaPolyfillCallable>, target: String?): Boolean =
-        target != null && functions.any { it.fqn == target && it.api?.composable == true }
-
     private fun render(sources: List<Source>, functions: List<RdmaPolyfillCallable>, forwardModule: String? = null, api: RdmaManifest? = null): List<PolyfillSourceFile> {
         if (sources.isEmpty()) return emptyList()
         val files = mutableListOf<PolyfillSourceFile>()
-        val composable = sources.any { callableByNameForCompose(functions, it.export?.target) || Regex("@(?:androidx\\.compose\\.runtime\\.)?Composable\\b").containsMatchIn(it.body) }
         val installers = mutableListOf<String>()
         val occupied = (sources.map { it.fqn } + functions.map { it.fqn }).toMutableSet()
         val callableNames = functions.map { it.fqn }.toSet()
@@ -149,7 +148,7 @@ object RdmaPolyfillMaterializer {
         val wrapped = mutableSetOf<String>()
         for ((i, group) in sources.groupBy { it.file }.values.withIndex()) {
             val emittedBodies = group.joinToString("\n") { it.body }
-            val header = if (!composable) group.first().header else group.first().header.lines().mapNotNull { line ->
+            val header = group.first().header.lines().mapNotNull { line ->
                 val imported = line.trim().takeIf { it.startsWith("import ") }?.removePrefix("import ")
                 val fqn = imported?.substringBefore(" as ")
                 val alias = imported?.substringAfter(" as ", imported.substringAfterLast('.'))?.trim('`')
@@ -228,53 +227,23 @@ object RdmaPolyfillMaterializer {
             }
             files += PolyfillSourceFile("Polyfill$i.kt", content)
         }
-        // The original Kotlin namespace resolves aliases, qualified calls, local shadowing and
-        // callable references. A file-level JsQualifier on an external function would cache the
-        // function at bundle load. These inline bodies instead read the current package member.
+        // Use the plugin's typed kernel view for every F/R, including bundles without Compose.
+        // Co-emitted function bodies live in holders: retained callers still go through the
+        // package stub and observe a later replacement of their dependency.
         val emitted = sources.map { it.fqn }.toSet()
-        val externals = functions.associateBy { it.fqn }.values.filter { it.fqn !in emitted || it.fqn in wrapped }
-        val groups = externals.groupBy { packageOf(it.fqn) }.toSortedMap()
-        for ((index, group) in (if (composable) emptyMap() else groups).entries.withIndex()) {
-            val (pkg, entries) = group
-            val obj = RdmaBridgeNames.packageObject(pkg)
-            val content = buildString {
-                appendLine("@file:Suppress(\"NOTHING_TO_INLINE\", \"unused\")")
-                appendLine(packageLine(pkg)).appendLine()
-                for (fn in entries.sortedBy { it.fqn }) {
-                    val name = fn.fqn.substringAfterLast('.')
-                    val params = fn.parameters.joinToString(", ") {
-                        "`${it.name}`: dynamic" + if (it.hasDefault) " = js(\"undefined\")" else ""
-                    }
-                    val args = fn.parameters.joinToString(", ") { "`${it.name}`" }
-                    if (fn.suspend) {
-                        appendLine("internal suspend inline fun `$name`($params): ${fn.resultType} =")
-                        appendLine("    kotlinx.coroutines.suspendCancellableCoroutine { continuation ->")
-                        appendLine("        val host = js(\"RDMA\")")
-                        appendLine("        val id = host.registerContinuation({ value: dynamic -> continuation.resumeWith(Result.success(value)) }, { error: dynamic -> continuation.resumeWith(Result.failure(${io.github.dendygrobovshik.kardman.types.RdmaSuspendAbi.failure("error")})) })")
-                        appendLine("        continuation.invokeOnCancellation { host.cancelContinuation(id) }")
-                        appendLine("        if (continuation.isActive) try { js(\"$obj\")[\"${RdmaBridgeNames.async(name)}\"](id${if (args.isEmpty()) "" else ", $args"}) }")
-                        appendLine("        catch (error: Throwable) { host.cancelContinuation(id); throw error }")
-                        appendLine("    }")
-                    } else {
-                        appendLine("internal inline fun `$name`($params): ${fn.resultType} =")
-                        appendLine("    js(\"$obj\")[\"${RdmaBridgeNames.function(name)}\"]($args)")
-                    }
-                }
-            }
-            files += PolyfillSourceFile("PolyfillStubs$index.kt", content)
+        val functionApi = functions.associateBy { it.fqn }.values.map {
+            requireNotNull(it.api) { "Missing typed bridge API for ${it.fqn}; rebuild the kernel manifest/source snapshot" }
         }
-        if (composable) {
-            val fullApi = requireNotNull(api) { "Rebuild the kernel manifest to materialize Compose polyfills" }
-            val exposed = fullApi.copy(
-                classes = fullApi.classes.filter { it.qualifiedName !in emitted },
-                enums = fullApi.enums.filter { it.qualifiedName !in emitted },
-                functions = functions.mapNotNull { it.api }.distinctBy { it.qualifiedName },
-            )
-            val pkg = "io.github.kardman.polyfill.bridge"
-            RdmaKernelStubGenerator(listOf(exposed), "", pkg, "").generate().forEach { (name, content) -> files += PolyfillSourceFile(name, content) }
-            files += PolyfillSourceFile("RdmaRuntimeBridge.kt", RdmaRuntimeBridgeSource.generate(pkg, ""))
-            files += PolyfillSourceFile("polyfill-api.json", Json.encodeToString(RdmaManifest.serializer(), fullApi))
-        }
+        val fullApi = (api ?: RdmaManifest()).copy(functions = functionApi)
+        val exposed = fullApi.copy(
+            classes = fullApi.classes.filter { it.qualifiedName !in emitted },
+            enums = fullApi.enums.filter { it.qualifiedName !in emitted },
+            functions = functionApi.filter { it.qualifiedName !in emitted || it.qualifiedName in wrapped },
+        )
+        val pkg = "io.github.kardman.polyfill.bridge"
+        RdmaKernelStubGenerator(listOf(exposed), "", pkg, "").generate().forEach { (name, content) -> files += PolyfillSourceFile(name, content) }
+        files += PolyfillSourceFile("RdmaRuntimeBridge.kt", RdmaRuntimeBridgeSource.generate(pkg, ""))
+        files += PolyfillSourceFile("polyfill-api.json", Json.encodeToString(RdmaManifest.serializer(), fullApi))
         if (installers.isNotEmpty()) {
             files += if (forwardModule == null) {
                 PolyfillSourceFile("PolyfillMain.kt", "fun main() {\n" + installers.joinToString("\n") { "    $it()" } + "\n}\n")

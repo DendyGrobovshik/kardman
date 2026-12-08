@@ -173,8 +173,9 @@ data class RdmaClassPolyfill(
     val blocker: String? = null,
 )
 
-/** Ordinary top-level bridge function a polyfill may call, including functions in other modules.
- * Scalar result types keep Kotlin overload resolution intact. Other wire values cross as dynamic.
+/** A top-level bridge function visible to F/R, including functions in other modules.
+ * [api] supplies the typed guest declaration; [parameters] retains logical arity/defaults
+ * used by the export adapters.
  */
 @Serializable
 data class RdmaPolyfillCallable(

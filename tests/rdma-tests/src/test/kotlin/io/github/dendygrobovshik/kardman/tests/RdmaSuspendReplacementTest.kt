@@ -20,7 +20,6 @@ import io.github.dendygrobovshik.kardman.types.*
 import kotlinx.serialization.json.*
 import org.jetbrains.kotlin.cli.common.ExitCode
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
-import org.jetbrains.kotlin.cli.js.K2JSCompiler
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -80,7 +79,7 @@ class RdmaSuspendReplacementTest {
         assertContains(code, "rdmaZasync_price")
         assertContains(code, "launchCall")
         assertContains(code, "installSlot(\"shop.price\"")
-        compileJs(next.walkTopDown().filter { it.extension == "kt" }.map { it.readText() }.toList())
+        compilePolyfill(next)
         assertEquals(historyText, historyFile.readText())
 
         // A newer compiler cannot supply a native slot absent from an older host.
@@ -95,7 +94,7 @@ class RdmaSuspendReplacementTest {
         val (_, additive) = analyze("@RDMA suspend fun price(n: Int = 3, extra: Int = n * 2): Int = n + extra")
         val appended = tmp.newFolder()
         cli(0, "dynamic-release", additive.path, versions.path, appended.path)
-        compileJs(appended.walkTopDown().filter { it.extension == "kt" }.map { it.readText() }.toList())
+        compilePolyfill(appended)
         val (_, incompatible) = analyze("@RDMA fun price(n: Int = 3): Int = n + 2")
         assertContains(cli(1, "dynamic-release", incompatible.path, versions.path, tmp.newFolder().path), "suspend modifier changed")
 
@@ -104,7 +103,7 @@ class RdmaSuspendReplacementTest {
         cli(0, "static-release", removed.path, versions.path, reverse.path)
         val restored = reverse.walkTopDown().filter { it.extension == "kt" }.map { it.readText() }.toList()
         assertTrue(restored.joinToString().contains("rdmaZasync_price"))
-        compileJs(restored)
+        compilePolyfill(reverse)
     }
 
     @Test
@@ -144,7 +143,7 @@ class RdmaSuspendReplacementTest {
         val sources = next.walkTopDown().filter { it.extension == "kt" }.map { it.readText() }.toList()
         assertContains(sources.joinToString(), "shop.Counter#new")
         assertContains(sources.joinToString(), "rdmaZasyncMethod_CounterZsnext")
-        compileJs(sources)
+        compilePolyfill(next)
     }
 
     @Test
@@ -153,8 +152,8 @@ class RdmaSuspendReplacementTest {
         val first = RdmaPolyfillMaterializer.materialize(caller, PolyfillResult(setOf("shop.price"), setOf("shop.price")))
         val (dependency) = analyze("@RDMA suspend fun dependency(n: Int): Int = n * 3", "dependency")
         val second = RdmaPolyfillMaterializer.materialize(dependency, PolyfillResult(setOf("shop.dependency"), setOf("shop.dependency")))
-        val one = compileJs(first.map { it.content })
-        val two = compileJs(second.map { it.content })
+        val one = compileJs(first)
+        val two = compileJs(second)
         val driver = tmp.newFile("verify.js").apply { writeText("""
             const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
             let id=0; const pending=new Map(), slots=new Map();
@@ -182,20 +181,10 @@ class RdmaSuspendReplacementTest {
         assertEquals(0, process.waitFor(), output)
     }
 
-    private fun compileJs(sources: List<String>): File {
+    private fun compileJs(sources: List<PolyfillSourceFile>): File {
         val root = tmp.newFolder().canonicalFile
-        val paths = sources.mapIndexed { i, text -> File(root, "Source$i.kt").apply { writeText(text) }.path }
-        val libraries = json.decodeFromString<List<String>>(File(System.getProperty("rdma.test.jsLibraries")).readText()).joinToString(File.pathSeparator)
-        fun stage(vararg args: String) {
-            val bytes = ByteArrayOutputStream()
-            val include = args.firstOrNull { it.startsWith("-Xinclude=") }?.substringAfter("=")
-            val dependencies = libraries + if (include == null) "" else File.pathSeparator + include
-            val exit = PrintStream(bytes).use { K2JSCompiler().exec(it, "-libraries", dependencies, "-ir-output-name", "bundle", *args) }
-            assertEquals(ExitCode.OK, exit, bytes.toString())
-        }
-        stage("-Xir-produce-klib-file", "-ir-output-dir", File(root, "klib").path, *paths.toTypedArray())
-        stage("-Xir-produce-js", "-ir-output-dir", File(root, "js").path, "-Xinclude=${File(root, "klib/bundle.klib")}", "-main", "call", "-Xir-dce")
-        return File(root, "js/bundle.js")
+        sources.forEach { File(root, it.name).writeText(it.content) }
+        return compilePolyfill(root)
     }
 
     private fun location(type: Class<*>) = File(type.protectionDomain.codeSource.location.toURI()).path

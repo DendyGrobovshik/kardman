@@ -27,7 +27,6 @@ import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
 import io.github.dendygrobovshik.kardman.types.RdmaClassPolyfill
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaParameterSignature
-import io.github.dendygrobovshik.kardman.types.RdmaPolyfillCallable
 import io.github.dendygrobovshik.kardman.types.RdmaSourceRange
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolSources
@@ -74,7 +73,7 @@ class RdmaPolyfillMaterializerTest {
             )
             val analysis = RdmaAnalysis("m", decls,
                 uses = listOf(RdmaUse("com.example.kernel.foo", "com.example.kernel.boo"), RdmaUse("com.example.kernel.foo", "com.example.kernel.goo")),
-                bridgeFunctions = listOf(RdmaPolyfillCallable("com.example.kernel.goo", listOf(RdmaParameterSignature("x", "kotlin.Int")), "kotlin.Int")),
+                bridgeFunctions = listOf(intPolyfillCallable("com.example.kernel.goo", listOf(RdmaParameterSignature("x", "kotlin.Int")))),
             )
             val files = RdmaPolyfillMaterializer.materialize(analysis, PolyfillResult(entries, nodes))
             return files.joinToString("\n// ---- file ----\n") { it.content }
@@ -97,8 +96,9 @@ class RdmaPolyfillMaterializerTest {
     fun `keeps Kotlin calls and looks up the current function on the package when called`() {
         val output = materialize(setOf("com.example.kernel.foo"), setOf("com.example.kernel.foo", "com.example.kernel.boo"))
         assertContains(output, "boo(x) + goo(x)")
-        assertContains(output, "inline fun `goo`(`x`: dynamic): kotlin.Int")
-        assertContains(output, "js(\"RDMA_com_example_kernel\")[\"goo\"](`x`)")
+        assertContains(output, "inline fun goo(x: kotlin.Int): kotlin.Int")
+        assertContains(output, "RdmaAbi.goo(x)")
+        assertContains(output, "@JsName(\"RDMA_com_example_kernel\")")
     }
 
     @Test
@@ -117,7 +117,7 @@ class RdmaPolyfillMaterializerTest {
             val body = "fun total() = first() + b.price()"
             source.writeText("package consumer\nimport a.price as first\n\n$body")
             val glue = RdmaDeclaration("consumer.total", RdmaSymbolKind.TOP_LEVEL_FUNCTION, "h", true, rangeOf(source, body))
-            val functions = listOf("a.price", "b.price", "A.price").map { RdmaPolyfillCallable(it, resultType = "kotlin.Int") }
+            val functions = listOf("a.price", "b.price", "A.price").map { intPolyfillCallable(it) }
             val analysis = RdmaAnalysis("m", listOf(glue), bridgeFunctions = functions)
             val forward = RdmaPolyfillMaterializer.materialize(analysis, PolyfillResult(setOf(glue.fqn), setOf(glue.fqn)))
             val snapshot = RdmaSymbolSources("m", mapOf(glue.fqn to source.readText()), functions)
@@ -126,9 +126,7 @@ class RdmaPolyfillMaterializerTest {
                 val output = files.joinToString("\n") { it.content }
                 assertContains(output, "import a.price as first")
                 assertContains(output, body)
-                assertContains(output, "js(\"RDMA_a\")[\"price\"]()")
-                assertContains(output, "js(\"RDMA_b\")[\"price\"]()")
-                assertContains(output, "js(\"RDMA_A\")[\"price\"]()")
+                for (pkg in listOf("a", "b", "A")) assertContains(output, "@JsName(\"RDMA_$pkg\")")
                 assertEquals(files.size, files.distinctBy { it.name.lowercase() }.size)
                 assertContains(output, "global.RDMA_consumer[\"total\"] = ::`total`")
                 assertEquals(1, files.count { "fun main()" in it.content })

@@ -146,10 +146,12 @@ fun rdmaCollectionPrototypes(): dynamic {
     return out
 }
 
-// Installs the collection classifiers on the RDMA bridge. Top-level `val`
-// initializers run in the module init block (before `main`), but Kotlin/JS DCE
-// removes an unreferenced private val; keep it public and reference it from
-// `rdmaRegisterComponent` so the classifiers are always installed at bundle load.
+// Install before any entry point can cross the bridge, even an ordinary function
+// called without registerComponent. Export keeps the eager initializer under DCE;
+// callers need no lazy-initialization getter on their hot path.
+@OptIn(kotlin.ExperimentalStdlibApi::class, kotlin.js.ExperimentalJsExport::class)
+@kotlin.js.JsExport
+@kotlin.js.EagerInitialization
 val rdmaListKindInstalled = run {
     RDMA.asDynamic().composableCallbackList = { value: List<dynamic> -> value.map { RDMA.blockFunction(it) }.asDynamic() }
     RDMA.asDynamic().composableListFromArray = { value: Array<dynamic> -> value.toList().asDynamic() }
@@ -163,7 +165,7 @@ val rdmaListKindInstalled = run {
     RDMA.collectionPrototypes = { -> rdmaCollectionPrototypes() }
     RDMA.installTracer = { on: Boolean -> rdmaInstallTracer(on) }
     if (RDMA.tracing == true) rdmaInstallTracer(true)
-    Unit
+    true
 }
 
 // Recomposition tracer (docs/guide/threads_and_performance.md#recomposition-tracer): the

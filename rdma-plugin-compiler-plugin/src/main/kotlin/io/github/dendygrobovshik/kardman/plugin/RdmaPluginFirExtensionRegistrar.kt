@@ -19,8 +19,8 @@ import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
 import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar.ExtensionRegistrarContext
 import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
 
-class RdmaPluginFirExtensionRegistrar(private val composeOnly: Boolean = false) : FirExtensionRegistrar() {
+class RdmaPluginFirExtensionRegistrar(private val polyfill: Boolean = false) : FirExtensionRegistrar() {
     override fun ExtensionRegistrarContext.configurePlugin() {
-        +FirAdditionalCheckersExtension.Factory { session -> RdmaPluginAdditionalCheckersExtension(session, composeOnly) }
+        +FirAdditionalCheckersExtension.Factory { session -> RdmaPluginAdditionalCheckersExtension(session, polyfill) }
     }
 }

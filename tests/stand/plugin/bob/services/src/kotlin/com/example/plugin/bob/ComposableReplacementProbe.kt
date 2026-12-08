@@ -46,8 +46,15 @@ import kotlinx.coroutines.*
     recordComposableProbe("stable-parent:plugin:$tick")
     replacementComposableStable("plugin", value, callback, content)
     LaunchedEffect(Unit) {
-        repeat(5) { delay(25); tick++ }
-        withTimeout(5000) { while (composableProbeCount("stable-parent:plugin:5") == 0) delay(10) }
+        repeat(5) { step ->
+            delay(25)
+            // Test five actual parent recompositions independently of the existing
+            // iOS queued-state-write limitation: tick++ can read a pending old value.
+            tick = step + 1
+            withTimeout(5000) {
+                while (composableProbeCount("stable-parent:plugin:${step + 1}") == 0) delay(10)
+            }
+        }
         delay(50)
         val bodies = composableProbeCount("stable-body-v2:plugin")
         check(bodies == 1) { "plugin stable child ran $bodies times for unchanged arguments" }

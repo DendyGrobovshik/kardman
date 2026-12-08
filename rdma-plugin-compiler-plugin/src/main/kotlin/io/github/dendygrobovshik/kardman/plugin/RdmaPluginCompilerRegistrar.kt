@@ -48,7 +48,7 @@ class RdmaPluginCommandLineProcessor : CommandLineProcessor {
     override val pluginId: String = "rdma-plugin-compiler-plugin"
 
     override val pluginOptions: Collection<AbstractCliOption> = listOf(
-        CliOption("polyfill", "<true|false>", "Run shared Compose source preparation for a kernel polyfill", required = false),
+        CliOption("polyfill", "<true|false>", "Run shared guest source preparation for a kernel polyfill", required = false),
         CliOption("rdmaManifest", "<path>", "Path(s) to rdma_api.json, joined by the platform path separator", required = false),
         CliOption("pluginPackage", "<package>", "Package of the plugin module", required = false),
         CliOption("registerComponentFqn", "<fqn>", "Fully-qualified name of the kernel internals registerComponent placeholder", required = false),
