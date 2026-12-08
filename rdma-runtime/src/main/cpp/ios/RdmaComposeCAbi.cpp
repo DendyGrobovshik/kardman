@@ -505,29 +505,14 @@ static jsi::Value resolveStateMethodCAbi(jsi::Runtime& rt, const std::string& n)
                 // is written as a value only on nullable states. The legacy path
                 // keeps the old skip-on-unboxable behavior for pre-descriptor jars.
                 void* boxed = boxStateValueCAbi(r, args[0], st->desc_);
-                if (g_inComposition) {
-                    // Rendezvous write during composition: the write runs inside the
-                    // UI thread's active composition snapshot, so it is visible to
-                    // the same pass' reads (docs/internals/compose_protocol.md#state) — the Android
-                    // backend follows the same contract.
-                    rdmaCallUi([state, boxed]() -> RdmaResult {
-                        rdma_stateSetValue(state, boxed);
-                        if (boxed) rdma_disposeStableRef(boxed);
-                        return RdmaResult::undefined();
-                    });
-                    return jsi::Value::undefined();
-                }
-                // Outside composition the UI thread is not in a rendezvous: post the
-                // write to the main queue so the Compose snapshot system records it
-                // and the Recomposer schedules a recomposition. The posted write holds
-                // its own handle: the proxy may be collected before it runs.
-                void* own = rdma_cloneHandle(state);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    rdma_stateSetValue(own, boxed);
+                auto result = rdmaDispatchStateOpCAbi(true, true, [state, boxed]() -> RdmaResult {
+                    rdma_stateSetValue(state, boxed);
                     if (boxed) rdma_disposeStableRef(boxed);
-                    rdma_disposeStableRef(own);
+                    RdmaResult error;
+                    if (captureCAbiError(error)) return error;
+                    return RdmaResult::undefined();
                 });
-                return jsi::Value::undefined();
+                return rdmaResultToJsiCAbi(r, result);
             });
     }
     return jsi::Value::undefined();
@@ -651,22 +636,30 @@ static std::string nestedElementType(const std::string& elementType) {
     return elementType.substr(5);
 }
 
-// State-backed collection ops obey the state-value channel's thread contract
-// (`StateProxyHostCAbi`): during composition the op runs inside the UI thread's
-// active composition snapshot via the rendezvous — the kernel snapshot record
-// must belong to the snapshot the composing pass can read/write; outside
-// composition writes are posted to the main queue so the Compose snapshot system
-// records them and the Recomposer schedules, and reads run directly. A plain
-// (non-state) collection runs directly. Returns the shim call's result; a
-// fire-and-forget posted write comes back as `Empty`.
+// Coalesce writes from a Hermes task. Clear before sending so a write racing
+// with notification delivery can schedule another pass. The callback has no
+// JS values or state handles and does not wait on Hermes or the UI thread.
+static void scheduleSnapshotNotifications() {
+    static std::atomic<bool> pending{false};
+    if (pending.exchange(true)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pending.store(false);
+        rdma_sendSnapshotNotifications();
+        if (const char* error = rdma_takeError()) {
+            LOGE("Snapshot apply notification failed: %s", error);
+        }
+    });
+}
+
+// Keep composition reads and writes in the active UI snapshot. Outside
+// composition the operation completes in the global snapshot on Hermes,
+// and only the apply notification is posted to the UI thread.
 RdmaResult rdmaDispatchStateOpCAbi(bool stateBacked, bool write, std::function<RdmaResult()> op) {
     if (!stateBacked) return op();
     if (g_inComposition) return rdmaCallUi(op);
-    if (write) {
-        dispatch_async(dispatch_get_main_queue(), ^{ RdmaResult res = op(); (void)res; });
-        return RdmaResult::empty();
-    }
-    return op();
+    auto result = op();
+    if (write) scheduleSnapshotNotifications();
+    return result;
 }
 
 // -------------------------------------------------------------------- map host

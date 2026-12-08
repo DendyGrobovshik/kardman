@@ -164,6 +164,10 @@ inline void* rdma_derivedStateOf(int64_t blockId, const char* typeDesc) {
 }
 inline void* rdma_stateGetValue(void* stateHandle) { static auto fn = (void* (*)(void*))rdma_lookupFunction("rdma_stateGetValue"); if (__builtin_expect(fn == nullptr, 0)) fn = (void* (*)(void*))rdma_lookupFunction("rdma_stateGetValue"); return fn(stateHandle); }
 inline void rdma_stateSetValue(void* stateHandle, void* value) { static auto fn = (void (*)(void*, void*))rdma_lookupFunction("rdma_stateSetValue"); if (__builtin_expect(fn == nullptr, 0)) fn = (void (*)(void*, void*))rdma_lookupFunction("rdma_stateSetValue"); fn(stateHandle, value); }
+inline void rdma_sendSnapshotNotifications() {
+    static auto fn = reinterpret_cast<void (*)()>(rdma_lookupFunction("rdma_sendSnapshotNotifications"));
+    fn();
+}
 
 // Snapshot collections: copy the borrowed source list/map handle into a
 // `SnapshotStateList`/`SnapshotStateMap`. Caller owns the returned handle.

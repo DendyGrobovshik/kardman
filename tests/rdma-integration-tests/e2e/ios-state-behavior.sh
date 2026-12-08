@@ -125,6 +125,8 @@ step_2_run_and_assert() {
     wait_marker "$log" "CAPTURE: body=7"
     wait_marker "$log" "CAPTURE: content=7"
     wait_marker "$log" "STATE_DOUBLE_SET: 20.5"
+    wait_marker "$log" "STATE_WRITE_ORDER_OK"
+    wait_marker "$log" "STATE_WRITE_RECOMPOSED"
     # A state read back from `remember` on a recomposition is the same proxy, typed.
     wait_marker "$log" "STATE_MAP: ok same=true"
     # derivedStateOf: the reader runs only when the result changes (1 + 3, not 31).

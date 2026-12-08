@@ -239,5 +239,12 @@ The stand also exposed an existing iOS limitation: outside composition state wri
 are queued to the main thread. A read-after-write probe on the unchanged native host
 and old plugin observed a stale value in 100/100 attempts. This is separate
 from compilation. The skipping test assigns parent ticks explicitly and awaits each
-recomposition, so it checks five real updates without relying on synchronous state
-readback. The state semantics gap remains open; see [limitations.md](limitations.md#plugin-code).
+recomposition, so it checks five real updates independently of state readback.
+The subsequent iOS fix commits the write on Hermes and queues the apply notification
+on the UI thread. The state probe checks immediate reads and recomposition separately.
+See [compose_protocol.md](../internals/compose_protocol.md#state).
+
+The state-write fix was also checked with the same stand HBC on two iOS Debug simulator
+hosts. Over four alternating pairs after warm-up, the median recomposition time moved
+from 21.5 to 20 ms with spin off and from 5.5 to 5 ms with spin at 50 µs. The launch
+medians overlap. This workload showed no slowdown.

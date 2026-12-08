@@ -20,8 +20,8 @@
 // same prototypes, names and semantics; only the leaf operations differ.
 //
 // Handle ownership (CAbiShim.kt): shim functions BORROW their input handles and
-// return NEW handles. Inputs created here are disposed here — inside the operation,
-// because a state-backed write may run later on the main queue.
+// return NEW handles. Inputs created here are disposed inside the operation,
+// which completes synchronously on Hermes or in the UI composition snapshot.
 
 #define LOG_TAG "RdmaCollectionsCAbi"
 

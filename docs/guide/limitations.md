@@ -54,11 +54,6 @@ What does not work yet, in one place. Each item names the workaround where there
   plugin `data class` equal to the previous one counts as changed (in `remember` keys,
   effect keys, composable parameters). Kernel objects compare by their `equals`, as in
   Compose. Keep the instance (`remember`) when skipping matters.
-- **iOS state writes outside composition are currently queued to the UI thread.**
-  An immediate read can still return the old value; consecutive `state.value++`
-  operations can lose increments. This is an existing Kotlin-semantics gap, not a
-  supported asynchronous state API. Android writes synchronously. See the current
-  implementation contract in [compose_protocol.md](../internals/compose_protocol.md#state).
 
 ## Objects and memory
 

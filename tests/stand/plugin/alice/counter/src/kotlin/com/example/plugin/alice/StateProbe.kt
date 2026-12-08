@@ -67,6 +67,7 @@ private inline fun safeSuite(suite: String, block: () -> Unit) {
 @Composable
 fun StateTypesProbe() {
     StateSubListProbe()
+    StateWriteOrderingProbe()
     // Each exercise runs exactly once per composition position: recomposition must
     // not repeat the mutations (a `+ 1L` write in composition would loop forever).
     remember {
@@ -79,6 +80,34 @@ fun StateTypesProbe() {
     }
     // Suspend crossings resume on the Hermes-thread dispatcher after composition.
     LaunchedEffect(Unit) { runLongSuspendSuite() }
+}
+
+@Composable
+private fun StateWriteOrderingProbe() {
+    val count = remember { mutableStateOf(0) }
+    val list = remember { mutableStateListOf(10) }
+    val map = remember { mutableStateMapOf("key" to 20) }
+    val observedCount = count.value
+    val observedItem = list[0]
+    val observedEntry = map["key"]
+    SideEffect {
+        if (observedCount == 100 && observedItem == 11 && observedEntry == 21) {
+            println("STATE_WRITE_RECOMPOSED")
+        }
+    }
+    LaunchedEffect(Unit) {
+        safeSuite("WRITE_ORDER") {
+            // This runs on Hermes after composition, where iOS used to queue setters.
+            repeat(100) { index ->
+                count.value++
+                check(count.value == index + 1) { "setter did not publish the increment" }
+            }
+            check(list.set(0, 11) == 10 && list[0] == 11) { "list mutation did not complete" }
+            check(map.put("key", 21) == 20 && map["key"] == 21) { "map mutation did not complete" }
+            check(runCatching { list.removeAt(5) }.isFailure) { "list mutation lost its exception" }
+            println("STATE_WRITE_ORDER_OK")
+        }
+    }
 }
 
 // The second write checks that a remembered view continues to subscribe after recomposition.

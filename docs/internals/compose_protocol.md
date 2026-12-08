@@ -121,10 +121,12 @@ proxy carrying the value's [descriptor](type_descriptors.md).
 - **Creation and reads** happen on the UI thread inside the active composition snapshot
   (`rdmaCallUi` during composition), so the read registers the dependency and a later write
   schedules a recomposition.
-- **Writes**: Android writes directly from the Hermes thread (the JVM snapshot system is
-  thread-safe); iOS posts the write to the main queue, because a Kotlin/Native write from
-  another thread bypasses the snapshot observation. A write cannot rendezvous: outside
-  composition the UI thread is not waiting at the boundary.
+- **Writes** complete before returning on both platforms. Inside composition they use
+  the active snapshot on the UI thread. Outside composition they run on Hermes against
+  the global snapshot. On iOS the bridge posts a coalesced apply notification to the
+  main queue so Compose can recompose. The notification carries no state handles.
+- A state-backed list or map mutation also returns its Kotlin result synchronously,
+  including the old value from `set` or `put`. Mutation failures reach the caller.
 - A value that does not fit the descriptor throws `RdmaException`.
 - `mutableStateListOf`/`mutableStateMapOf` create `SnapshotStateList`/`SnapshotStateMap`
   and return a state-backed collection proxy ([collections.md](collections.md)); its

@@ -32,6 +32,7 @@ import androidx.compose.runtime.cache
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import kotlin.native.EagerInitialization
 import kotlin.native.concurrent.ThreadLocal
 import kotlinx.cinterop.Arena
@@ -588,6 +589,10 @@ fun rdma_stateSetValue(stateHandle: COpaquePointer, value: COpaquePointer?) {
     }
 }
 
+fun rdma_sendSnapshotNotifications() = rdmaCaptureError(Unit) {
+    Snapshot.sendApplyNotifications()
+}
+
 /**
  * Snapshot collections (`mutableStateListOf`/`mutableStateMapOf`,
  * docs/design/type_descriptors.md#state-semantics). The source handle is only
@@ -749,6 +754,7 @@ private val _register = run {
     rdmaRegisterFunction("rdma_stateTypeDesc", staticCFunction(::rdma_stateTypeDesc))
     rdmaRegisterFunction("rdma_stateGetValue", staticCFunction(::rdma_stateGetValue))
     rdmaRegisterFunction("rdma_stateSetValue", staticCFunction(::rdma_stateSetValue))
+    rdmaRegisterFunction("rdma_sendSnapshotNotifications", staticCFunction(::rdma_sendSnapshotNotifications))
     rdmaRegisterFunction("rdma_mutableStateListOf", staticCFunction(::rdma_mutableStateListOf))
     rdmaRegisterFunction("rdma_mutableStateMapOf", staticCFunction(::rdma_mutableStateMapOf))
     rdmaRegisterFunction("rdma_scopeUpdateScope", staticCFunction(::rdma_scopeUpdateScope))

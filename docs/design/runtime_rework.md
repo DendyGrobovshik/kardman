@@ -15,8 +15,9 @@ limitations under the License.
 -->
 # Runtime rework: object model, lifetime, typed plugin surface, hotfix dispatch
 
-**Status:** stages 1–4 implemented and verified (2026-11-18); follow-ups are in the
-[backlog](#11-backlog). This is the decision record; the current mechanisms are described
+**Status:** stages 1–4 implemented and verified (2026-11-18). Active work is tracked in the
+[pre-release roadmap](pre_release_plan.md); the backlog below preserves historical context.
+This is the decision record; the current mechanisms are described
 in [internals/](../internals/overview.md).
 
 This document is the design and the plan for one coordinated rework of the bridge.
@@ -925,6 +926,9 @@ errors from accumulating across stages; devices, e2e and measurements stay in st
 
 ## 11. Backlog
 
+**Historical status list.** Use [pre_release_plan.md](pre_release_plan.md) for the current
+work queue. Older open items below need status verification before becoming tasks again.
+
 Work agreed on and deliberately postponed (2026-11-18). Nothing here is broken today;
 each item names what it would add.
 
@@ -993,7 +997,7 @@ once when its block was a remembered lambda (Android).
 | `is`/`as` against kernel types (§5.5) | Old hosts would still answer `false`; tied to versioning the call form (D2) |
 | Effects through the composer protocol | Works today; would only shrink the JVM pass |
 | `RdmaLock`: a framework lock for kernel code | Removes "our" deadlocks (§6.4) for code that uses it, without breaking §2.6: ownership follows the logical call across our thread switches (re-entry by the Hermes thread working for the owner is granted), and a Hermes thread waiting for it keeps serving the owner's queued requests (the rendezvous principle). `synchronized` and foreign locks stay the user's responsibility |
-| Polyfills compiled against the stubs (step 3.4) | Composable F/R use shared typed stubs; ordinary F/R retain their existing text rewrite |
+| ~~Polyfills compiled against the stubs (step 3.4)~~ | **done (2026-12-08, `e184495`):** all F/R use shared typed stubs and guest source preparation. |
 | Spot measurements (`demo/plugin/bench`) | Benchmarks planned on a large project |
 | `demo/versions` deprecation gate | The demo only shows the pipeline; its static release is not maintained |
 | Diagnostics for a call to a released block | A kernel that keeps a plugin lambda past its composition (e.g. a native delegate created once) calls a block the plugin already replaced and released; today the call does nothing, silently (found in the demo's iOS `ButtonList`, fixed there with `rememberUpdatedState`). At least a debug-build warning; the exact behaviour needs a short design |
@@ -1002,6 +1006,11 @@ once when its block was a remembered lambda (Android).
 | Nullable primitive widget parameters (`Double?`, `Int?`, …) | A primitive widget argument crosses unboxed, so `null` cannot cross (an omitted argument still selects the default through the mask). Needs a boxed path for the nullable case |
 
 ## 12. Pre-release plan
+
+**Historical audit.** This section records earlier findings and proposed checks; it is
+not the current implementation status or execution order. Follow the
+[pre-release roadmap](pre_release_plan.md), and reproduce an old finding before treating
+it as an outstanding defect.
 
 ### Compatibility fixes
 
