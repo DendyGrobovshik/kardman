@@ -23,6 +23,7 @@ elif scenario == 'composable':
     text = text.replace('composable-native-v1', 'composable-js-v2').replace('value + 1L', 'value + 100L')
     text = text.replace('listOf(1, 2)', 'listOf(100, 200)').replace('ComposableProbeValue(1)', 'ComposableProbeValue(100)')
     text = text.replace('mapOf("version" to 1)', 'mapOf("version" to 2)')
+    text = text.replace('stable-body-v1:', 'stable-body-v2:')
 else:
     raise ValueError(scenario)
 p.write_text(text)

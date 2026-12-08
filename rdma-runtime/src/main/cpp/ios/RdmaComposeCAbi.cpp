@@ -995,7 +995,18 @@ static void* callJsTypedCAbi(jsi::Runtime& rt, const std::shared_ptr<jsi::Functi
         jsi::Value result;
         auto proxy = makeComposerProxy(rt);
         RdmaComposerProxyScope proxyScope(proxy);
-        try { result = fn->call(rt, array, proxy); }
+        jsi::Value changed = jsi::Value::undefined();
+        if (rdma_arraySize(argsHandle) > 3) {
+            Owned nativeChanged(rdma_arrayGet(argsHandle, 3), rdma_disposeStableRef);
+            const auto count = rdma_arraySize(nativeChanged.get());
+            jsi::Array flags(rt, count);
+            for (int32_t i = 0; i < count; ++i) {
+                Owned flag(rdma_arrayGet(nativeChanged.get(), i), rdma_disposeStableRef);
+                flags.setValueAtIndex(rt, i, rdma_valueAsInt(flag.get()));
+            }
+            changed = std::move(flags);
+        }
+        try { result = fn->call(rt, array, proxy, changed); }
         catch (...) { g_inComposition = composing; throw; }
         g_inComposition = composing;
         if (resultDesc.empty() || resultDesc == "kotlin.Unit") return nullptr;
@@ -1022,17 +1033,6 @@ static void* callJsTypedCAbi(jsi::Runtime& rt, const std::shared_ptr<jsi::Functi
 // ------------------------------------------- kernel lambdas handed to JS
 
 namespace {
-// Owns the StableRef of a kernel lambda wrapped as a JS host function; released when
-// Hermes collects the JS function.
-struct KotlinLambdaHolder {
-    void* handle;
-    explicit KotlinLambdaHolder(void* h) : handle(h) {}
-    KotlinLambdaHolder(const KotlinLambdaHolder&) = delete;
-    KotlinLambdaHolder& operator=(const KotlinLambdaHolder&) = delete;
-    ~KotlinLambdaHolder() {
-        if (handle) rdma_disposeStableRef(handle);
-    }
-};
 using FunctionBlockIdFn = int64_t (*)(void*);
 using InvokeFunctionFn = void* (*)(void*, int32_t, void**);
 } // namespace
@@ -1054,15 +1054,15 @@ jsi::Value rdmaWrapNativeFunctionCAbi(jsi::Runtime& rt, void* handle, const std:
         rdma_disposeStableRef(handle);
         throw jsi::JSError(rt, "a kernel lambda with " + std::to_string(descs.size()) + " parameters cannot cross (at most 3)");
     }
-    auto holder = std::make_shared<KotlinLambdaHolder>(handle);
-    return jsi::Function::createFromHostFunction(
+    auto holder = std::make_shared<RdmaObjectNativeStateCAbi>(handle);
+    auto wrapped = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "rdmaKernelLambda"), (unsigned)descs.size(),
         [holder, descs, resultDesc](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
             std::vector<void*> argv(descs.size(), nullptr);
             for (size_t i = 0; i < descs.size(); i++) {
                 argv[i] = i < count ? jsiToHandle(r, args[i], descs[i]) : nullptr;
             }
-            void* res = invoke(holder->handle, (int32_t)argv.size(), argv.empty() ? nullptr : argv.data());
+            void* res = invoke(holder->handle(), (int32_t)argv.size(), argv.empty() ? nullptr : argv.data());
             checkKotlinError(r);
             if (resultDesc.empty() || resultDesc == "kotlin.Unit") {
                 if (res) rdma_disposeStableRef(res);
@@ -1070,14 +1070,16 @@ jsi::Value rdmaWrapNativeFunctionCAbi(jsi::Runtime& rt, void* handle, const std:
             }
             return rdmaWrapTypedHandleCAbi(r, res, resultDesc);
         });
+    wrapped.setNativeState(rt, holder);
+    return wrapped;
 }
 
 static jsi::Value rdmaWrapNativeContentCAbi(jsi::Runtime& rt, void* handle, const std::string& parameters) {
     if (!handle) return jsi::Value::null();
-    auto holder = std::make_shared<KotlinLambdaHolder>(handle);
+    auto holder = std::make_shared<RdmaObjectNativeStateCAbi>(handle);
     auto descs = rdmaContentDescs(parameters);
     if (descs.size() > 1) throw jsi::JSError(rt, "Native composable content supports zero or one argument");
-    return jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "nativeContent"), descs.size() + 2,
+    auto wrapped = jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "nativeContent"), descs.size() + 2,
         [holder, descs](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
             std::vector<void*> values(descs.size());
             for (size_t i = 0; i < descs.size(); ++i) values[i] = jsiToHandle(r, i < count ? jsi::Value(r, args[i]) : jsi::Value::undefined(), descs[i]);
@@ -1085,12 +1087,14 @@ static jsi::Value rdmaWrapNativeContentCAbi(jsi::Runtime& rt, void* handle, cons
                 using Invoke = void (*)(void*, int32_t, void**);
                 static auto invoke = reinterpret_cast<Invoke>(rdma_lookupFunction("rdma_invokeComposableFunction"));
                 if (!invoke) return RdmaResult::fromError(RdmaExceptionInfo{"Error", "Missing native composable invocation bridge", "", nullptr});
-                invoke(holder->handle, static_cast<int32_t>(values.size()), values.data());
+                invoke(holder->handle(), static_cast<int32_t>(values.size()), values.data());
                 RdmaResult error;
                 return captureCAbiError(error) ? error : RdmaResult::undefined();
             });
             return rdmaResultToJsiCAbi(r, result);
         });
+    wrapped.setNativeState(rt, holder);
+    return wrapped;
 }
 
 // ------------------------------------------- global uncaught handler (H2)

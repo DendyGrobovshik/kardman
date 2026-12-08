@@ -50,7 +50,10 @@ if (cell.blockId != 0L) {
 // original body
 ```
 
-Not hotfixed, that is a static load, a volatile load and a predictable branch.
+Without a replacement, the optimized path is a static load, a volatile load and a
+predictable branch. These are logical operations: Native Debug can retain a getter
+with its own function prologue and GC safepoint. In the measured Release framework,
+LLVM inlines it into an atomic `ldar` and branch.
 `RdmaSlotCell`, `rdmaSlotInvoke` and `rdmaSlotHandled` are generated into each kernel
 module's package by the kernel Gradle plugin (`RdmaSlots.kt`; the native actuals in
 `RdmaSlotsNative.kt` call the app's generated JNI exports on Android and the runtime's
@@ -88,9 +91,16 @@ The native prologue runs before the original Compose groups and default handling
 normalizes the hidden default masks, skips omitted argument conversion and passes the
 current Composer to Hermes. Appended trailing defaulted parameters are filled by the
 new implementation, including calls from unchanged old native code and plugin HBC.
-Changed flags are conservatively unknown; the JS Compose body checks its parameters.
-A replaced call may therefore do more comparisons than a native call with propagated
-stability flags. The unchanged native path keeps the same load/load/branch prologue.
+Native changed masks are forwarded to the generated composable lambda, preserving
+already computed parameter knowledge and restart flags. The existing package widget
+call form carries no changed masks, so that boundary uses unknown flags as before.
+Native function/content wrappers expose their underlying native value to Compose key
+comparison: creating a fresh JS wrapper must not restart `remember` or an effect keyed
+by the same native callback. Their callable and NativeState share one root; this does not
+canonicalize JS wrappers or create cross-runtime object identity.
+The native path without a replacement executes a load/load/branch prologue. Before
+composable replacement support it had no slot at all, so this is additional dispatch
+work. End-to-end benchmarks cannot prove that its cost is literally zero.
 
 There is no second Recomposer. Groups, remembered slots, observable state and effect
 lifetimes remain in the native composition. JS objects stored by `remember` use the
@@ -136,6 +146,12 @@ also be present in every targeted H. Release history records these capabilities 
 when a static SDK upgrade leaves the function's source unchanged. Current compiler
 support cannot supply a trampoline missing from an older native binary.
 
+The framework has no published builds yet. These historical-capability checks do not
+exclude any real released host: the first release is built with the complete bridge.
+They protect a hypothetical SDK history, and prerelease prototypes can be rebuilt.
+Adding or removing `@Composable` on an already published callable is an ABI change and
+is rejected, like changing its parameter or result type.
+
 A dynamic release fails if a required host cannot run it. A static release may bake the
 change and omit F for an incapable older host; affected APIs and their transitive callers
 then receive an availability floor. A plugin cannot claim a `minHost` below that floor.
@@ -164,7 +180,9 @@ A Node probe checks retained JS callers and rollback; it is not a native Compose
 The native probe exercises `Unit`, String, nullable values, exact Long, List, Map and
 `@RDMA` object results, native UI leaves and composable content. Both unchanged native
 callers and plugin callers verify remember retention, state-driven recomposition,
-effect key changes, cancellation and disposal. A static callback-valued result also
+effect key changes, cancellation and disposal. A stable-child probe forces five parent
+updates, requires one child body execution, then changes a scalar and requires a second
+execution without rerunning callback/content-keyed remember or restarting the effect. A static callback-valued result also
 checks the native widget result bridge; dynamic callback-valued results remain blocked.
 
 With locally published SDK artifacts and the stand's built Swift launcher:
@@ -181,3 +199,9 @@ python3 tests/rdma-integration-tests/e2e/class-replacement.py ios /tmp/kardman-c
 Use a fresh directory and a dedicated Android emulator: its stand app data is cleared.
 iOS uses a temporary simulator. Preparation restores the source fixture on failure.
 The reverse check retains byte-for-byte the old plugin HBC and loads no replacement F.
+
+The stable-child probe also runs with a native V2 host and the exact old plugin HBC.
+It previously exposed fresh callback/content closures in the iOS C-ABI entry on each
+call. The C entry now forwards raw arguments to a non-restartable source trampoline,
+which resolves defaults and uses the same remembered runtime wrappers as Android.
+The public widget call form and C entry signatures are unchanged.

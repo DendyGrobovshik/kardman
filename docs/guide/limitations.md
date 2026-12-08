@@ -23,8 +23,16 @@ What does not work yet, in one place. Each item names the workaround where there
   extension functions cannot be `@RDMA`. Use distinct names.
 - **No generics** other than `List` and `Map`; no `Array`, no data classes without
   `@RDMA`. Make the type `@RDMA` or pass its fields.
-- **Lambdas** have at most 3 parameters; `suspend` lambdas and lambdas inside collections or
-  state are not supported. Widget callbacks must return `Unit`.
+- **Ordinary lambdas** have at most 3 parameters; `suspend` lambdas and lambdas in generic
+  collection/state channels are not supported. Widgets additionally support
+  `List<() -> Unit>` callbacks; their callbacks return `Unit`.
+- **Composable content parameters** support `@Composable () -> Unit` and
+  `@Composable (Int) -> Unit`. This is narrower than arbitrary Kotlin function types.
+- **Widget parameters** have a separate conversion path: in particular, `Map` parameters
+  are not implemented there even though ordinary function parameters and composable
+  results support maps.
+- **Direct `Flow` / `StateFlow` signatures** remain unsupported; explicit bridge adapters
+  are a separate prototype.
 - **Enums** cannot be elements of a `List`/`Map`; `values()`/`entries` are not available
   in plugins.
 - **U+0000 in a `String` on iOS** — the iOS bridge passes strings as C strings, so a string

@@ -172,12 +172,18 @@ by `changed(lambda)`). The slot table is native, so the proxy converts `x` into 
 | primitive (number, string, boolean) | boxed value | value |
 | kernel object proxy | the kernel object | its `equals` |
 | state proxy | the native `MutableState` | reference |
+| wrapped native function/content | the native function object | its `equals` |
 | any other JS object or function | `JsIdentityKey(id)` | the id: identity |
 
 The identity id comes from a per-runtime JS `WeakMap` (`common/RdmaIdentity.cpp`): the same
 object always gets the same id, ids are never reused, and an entry lives as long as its
 object. The slot holds only the small key, not the JS object. A plugin object is therefore
 compared by identity, not by its Kotlin `equals`.
+
+On both platforms, native widget entries resolve plugin block ids inside the active
+composition through `rdmaRememberContent*` / `rdmaRememberCallback*`. Repeating the same
+block id therefore reuses its composition-owned native wrapper; changing it replaces
+the holder. A wrapper is not shared globally between call sites.
 
 ## Effects
 

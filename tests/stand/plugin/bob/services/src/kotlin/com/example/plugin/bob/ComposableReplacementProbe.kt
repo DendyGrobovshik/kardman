@@ -23,6 +23,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import com.example.kernel.internal.services.replacementComposableStable
+import com.example.kernel.internal.services.ComposableReplacementLeaf
 import com.example.kernel.internal.services.NativeComposableReplacementProbe
 import com.example.kernel.internal.services.ReplacementComposableView
 import com.example.kernel.internal.services.recordComposableProbe
@@ -36,7 +38,31 @@ import com.example.kernel.internal.services.replacementComposableItems
 import com.example.kernel.internal.services.replacementComposableObject
 import kotlinx.coroutines.*
 
+@Composable private fun ComposableSkipProbe() {
+    var value by remember { mutableIntStateOf(0) }
+    var tick by remember { mutableIntStateOf(0) }
+    val callback = remember { { recordComposableProbe("stable-callback:plugin") } }
+    val content: @Composable () -> Unit = { ComposableReplacementLeaf("stable-plugin") }
+    recordComposableProbe("stable-parent:plugin:$tick")
+    replacementComposableStable("plugin", value, callback, content)
+    LaunchedEffect(Unit) {
+        repeat(5) { delay(25); tick++ }
+        withTimeout(5000) { while (composableProbeCount("stable-parent:plugin:5") == 0) delay(10) }
+        delay(50)
+        val bodies = composableProbeCount("stable-body-v2:plugin")
+        check(bodies == 1) { "plugin stable child ran $bodies times for unchanged arguments" }
+        value = 1
+        withTimeout(5000) { while (composableProbeCount("stable-value:plugin:1") == 0) delay(10) }
+        check(composableProbeCount("stable-body-v2:plugin") == 2)
+        check(composableProbeCount("stable-remember:plugin") == 1) { "plugin callback remember key changed" }
+        check(composableProbeCount("stable-content-key:plugin") == 1) { "plugin content remember key changed" }
+        check(composableProbeCount("stable-effect:plugin") == 1) { "plugin callback effect restarted" }
+        recordComposableProbe("stable-finished:plugin")
+    }
+}
+
 @Composable fun ComposableReplacementProbe() {
+    ComposableSkipProbe()
     NativeComposableReplacementProbe()
     var tag by remember { mutableStateOf("plugin-a") }
     var seed by remember { mutableIntStateOf(10) }
@@ -86,6 +112,8 @@ import kotlinx.coroutines.*
             await("launch-cancel:plugin-b")
             check(composableProbeCount("effect-start:plugin-a") == 1)
             check(composableProbeCount("effect-start:plugin-b") == 1)
+            phase = "stable child skipping"
+            await("stable-finished:plugin")
             println("COMPOSABLE_REPLACEMENT_PLUGIN: OK")
         } catch (error: Throwable) {
             println("COMPOSABLE_REPLACEMENT_PLUGIN_FAILED: $phase: ${error.message}")

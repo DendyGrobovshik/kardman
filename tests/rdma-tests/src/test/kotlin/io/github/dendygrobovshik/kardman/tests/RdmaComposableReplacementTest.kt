@@ -35,10 +35,11 @@ class RdmaComposableReplacementTest {
     private val json = Json { ignoreUnknownKeys = true }
     private val compose get() = System.getProperty("rdma.test.composeCompiler")
 
-    private fun analyze(body: String): Pair<RdmaAnalysis, File> {
+    private fun analyze(body: String, slotSource: String? = null): Pair<RdmaAnalysis, File> {
         val dir = tmp.newFolder().canonicalFile
-        val annotation = File(dir, "RDMA.kt").apply { writeText("package io.github.dendygrobovshik.kardman; internal annotation class RDMA") }
+        val annotation = File(dir, "RDMA.kt").apply { writeText("package io.github.dendygrobovshik.kardman; internal annotation class RDMA; internal annotation class RuntimeLocal") }
         val source = File(dir, "Api.kt").apply { writeText("package shop\nimport io.github.dendygrobovshik.kardman.RDMA\nimport androidx.compose.runtime.*\nimport androidx.compose.runtime.ReusableContent\n$body") }
+        val slots = slotSource?.let { File(dir, "Slots.kt").apply { writeText(it) } }
         val manifest = File(dir, "manifest/kernel_manifest_android.json")
         val output = ByteArrayOutputStream()
         val status = PrintStream(output).use { K2JVMCompiler().exec(it,
@@ -46,7 +47,7 @@ class RdmaComposableReplacementTest {
             "-Xplugin=$compose,${location(RdmaReleaseCli::class.java)}",
             "-P", "plugin:rdma-kernel-compiler-plugin:moduleId=shop",
             "-P", "plugin:rdma-kernel-compiler-plugin:jsonOutputDir=${manifest.parent}",
-            "-d", File(dir, "classes").path, annotation.path, source.path) }
+            "-d", File(dir, "classes").path, annotation.path, source.path, *listOfNotNull(slots?.path).toTypedArray()) }
         assertEquals(ExitCode.OK, status, output.toString())
         return json.decodeFromString<RdmaAnalysis>(manifest.readText()) to manifest
     }
@@ -221,6 +222,51 @@ class RdmaComposableReplacementTest {
             RdmaPolyfillPreprocessor.main(arrayOf(dir.path, System.getProperty("rdma.test.jsLibraries"), location(RdmaPolyfillPreprocessor::class.java)))
         }
         assertContains(error.message!!, "Compose polyfill source preparation failed")
+    }
+
+    @Test fun `native Compose slots forward all changed masks before entering original groups`() {
+        val parameters = (0..10).joinToString { "p$it: Int" }
+        val (_, manifest) = analyze("@RDMA @Composable fun target($parameters): Int = p0", """
+            package com.example.kernel
+            internal class RdmaSlotCell(val fqn: String, pd: String, rd: String) { @Volatile @JvmField var blockId: Long = 1L }
+            internal fun rdmaSlotInvoke(cell: RdmaSlotCell, args: Array<Any?>): Any? = null
+            internal fun rdmaSlotHandled(value: Any?): Boolean = true
+            @io.github.dendygrobovshik.kardman.RuntimeLocal
+            internal var observedChanged: Array<Any?> = emptyArray()
+            internal fun rdmaComposableSlotInvoke(cell: RdmaSlotCell, args: Array<Any?>, composer: Any?, defaults: Array<Any?>, changed: Array<Any?>): Any? {
+                observedChanged = changed
+                return args[0]
+            }
+        """.trimIndent())
+        val classes = File(manifest.parentFile.parentFile, "classes")
+        var reads = 0
+        org.jetbrains.org.objectweb.asm.ClassReader(File(classes, "shop/ApiKt.class").readBytes()).accept(
+            object : org.jetbrains.org.objectweb.asm.ClassVisitor(org.jetbrains.org.objectweb.asm.Opcodes.ASM9) {
+                override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): org.jetbrains.org.objectweb.asm.MethodVisitor? {
+                    if (name != "target") return null
+                    return object : org.jetbrains.org.objectweb.asm.MethodVisitor(org.jetbrains.org.objectweb.asm.Opcodes.ASM9) {
+                        override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) {
+                            if (owner == "com/example/kernel/RdmaSlotCell" && name == "blockId") reads++
+                        }
+                        override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) {
+                            assertFalse(owner == "com/example/kernel/RdmaSlotCell" && name == "getBlockId", "The fast path must not call a getter")
+                        }
+                    }
+                }
+            }, org.jetbrains.org.objectweb.asm.ClassReader.SKIP_DEBUG,
+        )
+        assertEquals(1, reads)
+        java.net.URLClassLoader(arrayOf(classes.toURI().toURL()), javaClass.classLoader).use { loader ->
+            val composerType = androidx.compose.runtime.Composer::class.java
+            val composer = java.lang.reflect.Proxy.newProxyInstance(loader, arrayOf(composerType)) { _, method, _ ->
+                error("The native slot must run before original Composer operations: ${'$'}{method.name}")
+            }
+            val target = loader.loadClass("shop.ApiKt").methods.single { it.name == "target" }
+            val result = target.invoke(null, *((0..10).map { it as Any? } + listOf(composer, 0x42, 0x84)).toTypedArray())
+            assertEquals(0, result)
+            val observed = loader.loadClass("com.example.kernel.SlotsKt").methods.single { it.name == "getObservedChanged" }.invoke(null) as Array<*>
+            assertEquals(listOf(0x42, 0x84), observed.toList())
+        }
     }
 
     private fun compile(input: File): File {

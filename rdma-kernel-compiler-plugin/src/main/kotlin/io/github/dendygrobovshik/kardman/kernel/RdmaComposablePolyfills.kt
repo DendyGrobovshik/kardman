@@ -43,7 +43,9 @@ internal object RdmaComposablePolyfills {
         val key = RdmaBridgeNames.widget(api.name)
         val args = api.parameters.indices.map { "values[$it]" }
         // A composable lambda carries its receiver bit as well as the value parameters.
-        val dirty = List(maxOf(1, (api.parameters.size + 1 + 9) / 10)) { "0" }
+        val dirty = List(maxOf(1, (api.parameters.size + 1 + 9) / 10)) { i ->
+            "(if (jsTypeOf(changed) == \"undefined\" || changed == null || changed.length <= $i) 0 else changed[$i])"
+        }
         val invocation = (args + "composer" + dirty).joinToString()
         val kinds = api.parameters.joinToString { p -> when {
             p.type.type is RdmaType.FunctionType -> "1"
@@ -54,7 +56,7 @@ internal object RdmaComposablePolyfills {
         appendLine("        io.github.kardman.polyfill.bridge.rdmaListKindInstalled")
         appendLine("        global.RDMA.setComposerEmpty(androidx.compose.runtime.Composer.Companion.Empty)")
         appendLine("        val body = ($reference).asDynamic()")
-        appendLine("        val implementation = fun(values: dynamic, composer: dynamic): dynamic { return body($invocation) }")
+        appendLine("        val implementation = fun(values: dynamic, composer: dynamic, changed: dynamic): dynamic { return body($invocation) }")
         appendLine("        val exposed = global.RDMA.composableEntry(implementation, arrayOf<dynamic>($kinds))")
         appendLine("        exposed.__kardmanSlotImplementation = implementation")
         appendLine("        global.$obj[\"$key\"] = exposed")

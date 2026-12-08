@@ -45,10 +45,14 @@ thread — the whole plugin stands still.
   synchronous `@RDMA` function, and don't wait for the main thread there
   (`runBlocking(Dispatchers.Main)`); post to it from a coroutine instead. Writing Compose
   state (`MutableState`) is fine.
-- **Widgets are the exception:** `@Composable` `@RDMA` functions run on the UI thread; the
-  framework switches threads for them.
-- **Callbacks into the plugin** may be called from any kernel thread. The call returns at
-  once; the lambda runs later on the plugin's thread.
+- **Native widgets are the exception:** their native `@Composable @RDMA` bodies run on
+  the UI thread. A dynamically replaced body runs on Hermes and uses the active native
+  composition through the rendezvous. Native composable content is invoked synchronously
+  on the UI thread while that composition is active; it is not a queued event.
+- **Ordinary callbacks into the plugin** are synchronous, including `() -> Unit`. They
+  may be called from any kernel thread, but the caller waits for the Hermes invocation
+  and receives its failure. Framework event delivery, such as Compose clicks, can use
+  the explicit queued path.
 
 ## Hotfixes and locks
 
@@ -80,7 +84,7 @@ The same holds for kernel code calling an `open` method that a plugin overrides.
 |---|---|
 | a call or property access on a kernel object | one crossing (~12 µs) |
 | `for`/`map`/`forEach` over a kernel collection | one crossing plus element conversion |
-| a callback from the kernel | posted; runs when the plugin thread is free |
+| an ordinary callback from the kernel | synchronous Hermes invocation; caller waits |
 | a widget call | one crossing plus a switch to the UI thread |
 
 How the threads work inside: [threading.md](../internals/threading.md).
@@ -162,3 +166,50 @@ gain, the battery and the frame times on your own screens before turning it on i
 On the stand: `adb shell am start ... --ei rdmaSpinUs 50` (Android),
 `SIMCTL_CHILD_RDMA_SPIN_US=50` (iOS); the benchmark is the `alice:counter/bench` component
 (`--es rdmaScreen alice:counter/bench`, `SIMCTL_CHILD_RDMA_SCREEN`).
+
+## Composable dispatch regression check (2026-12-08)
+
+The stand's unchanged `alice:counter/bench` composes 100 rows of two texts over 20
+updates. Builds are interleaved in alternating order; one warm-up pair is discarded,
+then six pairs are measured. The table reports the median of each build's six launch
+medians, in milliseconds. The stand prints integer milliseconds: half-millisecond
+aggregate differences are not sub-millisecond timer precision or proof of a speedup.
+These are composition timings on an Android emulator / iOS simulator, not frame-time
+or physical-device guarantees.
+
+| Comparison | Spin off, before → after | Spin 50 µs, before → after |
+|---|---|---|
+| Android Debug: SDK before composable replacement → corrected implementation | 187 → 187.5 ms | 11 → 11 ms |
+| iOS Debug: SDK before composable replacement → corrected implementation | 20.5 → 17.5 ms | 5 → 5.5 ms |
+| iOS Release control: same corrected SDK with composable slots disabled → enabled | 16 → 15.5 ms | 2 → 2 ms |
+
+The Debug iOS difference was not dismissed as zero cost. Inspection found an
+out-of-line slot getter with a function prologue and GC safepoint. In Release,
+LLVM inlines it: the kernel `Text` has atomic `ldar` instructions and no getter
+call; the control without composable slots has neither. Native's normal field
+access rules remain intact; experimental IR access/inlining changes are not used.
+The Release control changes only slot eligibility, retaining identical runtime,
+UI sources and plugin HBC. This isolates dispatch support from other SDK changes.
+An atomic read and branch are still additional work; these tests do not prove zero
+cost for every workload.
+
+Timing alone missed a correctness/performance regression: stable native function and
+content arguments acquired fresh JS wrappers, and native changed masks were discarded.
+The stable-child probe initially ran six bodies instead of one on both platforms.
+It now requires one body over five parent updates, then a second after a scalar
+change, with callback/content-keyed remember and effects retained. The inverse matrix
+also exposed fresh iOS native widget closures for one plugin block id. iOS now uses
+composition-owned remembered wrappers, as Android already did. These are semantic
+assertions, independent of noisy timing thresholds.
+
+Use saved stand app folders (`host.apk` / `host.app`), with no replacement F loaded:
+
+```sh
+ANDROID_SERIAL=emulator-5554 python3 tests/rdma-integration-tests/e2e/composition-performance.py android /tmp/before /tmp/after /tmp/android-perf
+python3 tests/rdma-integration-tests/e2e/composition-performance.py ios /tmp/before /tmp/after /tmp/ios-perf
+```
+
+The runner clears the dedicated Android stand app and creates/removes a temporary
+iOS simulator. It preserves per-launch logs, raw measurements and a summary. Use
+`--pairs N` and `--spin 0 50` to repeat a specific comparison. It does not infer a
+pass/fail threshold from emulator timings.

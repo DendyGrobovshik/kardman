@@ -24,15 +24,14 @@ import java.io.OutputStream
 /**
  * C-ABI variant of [RdmaWidgetGenerator] for the iOS backend. Emits:
  *  - `RdmaWidgetEntries_<mod>_<index>.kt` — the C-compatible widget entry STUBS (the body is
- *    injected as IR by [CAbiWidgetIrGenerator]), the content/callback lambda helper
- *    functions, and the `@EagerInitialization` + `staticCFunction` registration;
+ *    injected as IR by [CAbiWidgetIrGenerator]), non-restartable source trampolines,
+ *    and the `@EagerInitialization` + `staticCFunction` registration;
  *  - `RdmaWidgetBridge_<mod>.h/cpp` — JSI `HostFunction`s that call the entry through
  *    the function-pointer registry (no composer/changed crossing) inside `rdmaCallUi`.
  *
- * Defaulted trailing parameters use the "resolved-vals" scheme: the entry stub takes the raw
- * parameters as `_p0.._pN` plus a trailing `mask: Int`, re-materializes each value with an ordered
- * `val <name> = if (mask and (1 shl i) != 0) (<default>) else <converted>` declaration, then calls a
- * generated `_impl` function whose body [CAbiWidgetIrGenerator] fills with the widget call.
+ * The entry forwards raw parameters and the optional default mask into its source trampoline.
+ * Defaults and block wrappers are resolved there, inside the active composition. In particular,
+ * callbacks/content use the existing remembered runtime wrappers, just as on Android.
  */
 class CAbiWidgetGenerator(
     private val cppOutput: (String, String) -> OutputStream,
@@ -142,9 +141,14 @@ class CAbiWidgetGenerator(
 package $widgetEntriesPackage
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.currentComposer
-import io.github.dendygrobovshik.kardman.runtime.RdmaBlockRef
-import io.github.dendygrobovshik.kardman.runtime.RdmaComposeHost
+import androidx.compose.runtime.NonRestartableComposable
+import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent0
+import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
+import io.github.dendygrobovshik.kardman.runtime.rdmaRememberCallback0
+import io.github.dendygrobovshik.kardman.runtime.rdmaRememberCallback1
+import io.github.dendygrobovshik.kardman.runtime.rdmaRememberCallback2
+import io.github.dendygrobovshik.kardman.runtime.rdmaRememberCallback3
+import io.github.dendygrobovshik.kardman.runtime.rdmaRememberCallbackList
 import io.github.dendygrobovshik.kardman.runtime.rdmaRegisterFunction
 import io.github.dendygrobovshik.kardman.runtime.rdmaToKString
 import kotlin.native.EagerInitialization
@@ -185,120 +189,63 @@ import kotlinx.cinterop.toKString
         out.write("\n")
         out.write("private fun <T : Any> COpaquePointer.obj(): T = asStableRef<Any>().get() as T\n\n")
         for (fn in widgets) {
-            out.write(lambdaHelpers(fn))
-        }
-        for (fn in widgets) {
             out.write(stub(fn))
-        }
-        for (fn in widgets) {
-            if (classify(fn).any { it.hasDefault }) out.write(implStub(fn))
             out.write(trampoline(fn))
         }
         out.write(registration(index, widgets))
         out.close()
     }
 
-    private fun lambdaHelpers(fn: RdmaFunctionInfo): String {
-        val cName = CAbi.widget(moduleId, fn)
-        return classify(fn).mapNotNull { p -> helper(cName, p) }.joinToString("")
-    }
-
-    // Each helper wraps the block id into a holder (docs/design/runtime_rework.md §4):
-    // the lambda keeps the plugin block alive while the composition holds the lambda,
-    // and callbacks carry their parameter descriptors (§4.5).
-    private fun helper(cName: String, p: Param): String? = when (p) {
-        is Param.Content -> {
-            when (p.arity) {
-                0 -> "fun ${cName}_arg_${p.name}(${p.idName}: Long): @Composable () -> Unit {\n" +
-                    "    val ref = RdmaBlockRef(${p.idName})\n" +
-                    "    return { RdmaComposeHost.nativeInvokeScopeBlock(ref.id, currentComposer, 0); ref.touch() }\n}\n"
-                1 -> "fun ${cName}_arg_${p.name}(${p.idName}: Long): @Composable (Int) -> Unit {\n" +
-                    "    val ref = RdmaBlockRef(${p.idName})\n" +
-                    "    return { p0 -> RdmaComposeHost.nativeInvokeScopeBlock1(ref.id, currentComposer, 0, p0); ref.touch() }\n}\n"
-                else -> error("Content lambda arity ${p.arity} is not supported (only 0 or 1)")
-            }
-        }
-        is Param.Callback -> {
-            val ret = if (p.arity == 0) "() -> Unit"
-            else "(" + p.paramTypes.joinToString(", ") { refKotlinType(it) } + ") -> Unit"
-            val lambda = if (p.arity == 0) {
-                "{ RdmaComposeHost.nativeInvokeCallback(ref.id, emptyArray<Any?>()); ref.touch() }"
-            } else {
-                val params = (0 until p.arity).joinToString(", ") { "p$it" }
-                val arr = (0 until p.arity).joinToString(", ") { "p$it" }
-                "{ $params -> RdmaComposeHost.nativeInvokeCallback(ref.id, arrayOf<Any?>($arr)); ref.touch() }"
-            }
-            val descs = if (p.arity == 0) "" else RdmaCallbackDescs.joined(p.paramTypes)
-            "fun ${cName}_arg_${p.name}(${p.idName}: Long): $ret {\n" +
-                "    val ref = RdmaBlockRef(${p.idName}).withParamDescs(\"$descs\")\n" +
-                "    return $lambda\n}\n"
-        }
-        is Param.ListVal -> {
-            val elemKotlin = refKotlinType(p.elemType)
-            "fun ${cName}_arg_${p.name}(${p.name}: COpaquePointer): List<$elemKotlin> = ${p.name}.obj<List<$elemKotlin>>()\n"
-        }
-        is Param.ListHandle -> when (p.arity) {
-            0 -> "fun ${cName}_arg_${p.name}(${p.name}: COpaquePointer): List<() -> Unit> = ${p.name}.obj<List<Long>>().map { id ->\n" +
-                "    val ref = RdmaBlockRef(id)\n" +
-                "    val fn: () -> Unit = { RdmaComposeHost.nativeInvokeCallback(ref.id, emptyArray<Any?>()); ref.touch() }\n" +
-                "    fn\n}\n"
-            else -> error("List callback arity ${p.arity} is not supported (only 0)")
-        }
-        else -> null
-    }
-
     private fun stub(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
-        val cName = CAbi.widget(moduleId, fn)
-        val hasDefaults = params.any { it.hasDefault }
-        if (!hasDefaults) return "fun $cName(${params.joinToString(", ") { cParamSig(it) }})${if (fn.returnType.type is RdmaType.UnitType) "" else ": COpaquePointer?"} {\n    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return null"}\n}\n"
-        val sig = params.mapIndexed { i, p -> "${RdmaDefaultSupport.raw(i)}: ${cParamKotlinType(p)}" }
-            .plus(listOf("mask: Int"))
-            .joinToString(", ")
-        val resolutions = StringBuilder()
+        val signature = rawSignature(params)
+        val result = if (fn.returnType.type is RdmaType.UnitType) "" else ": COpaquePointer?"
+        val body = if (fn.returnType.type is RdmaType.UnitType) "" else "return null"
+        return "fun ${CAbi.widget(moduleId, fn)}($signature)$result {\n    $body\n}\n"
+    }
+
+    private fun rawSignature(params: List<Param>): String = (params.mapIndexed { i, p ->
+        "${RdmaDefaultSupport.raw(i)}: ${cParamKotlinType(p)}"
+    } + if (params.any { it.hasDefault }) listOf("mask: Int") else emptyList()).joinToString(", ")
+
+    /** Resolve ids inside the composition, using the same remembered wrappers as Android. */
+    private fun trampoline(fn: RdmaFunctionInfo): String = buildString {
+        val params = classify(fn)
+        appendLine("@Composable")
+        appendLine("@NonRestartableComposable")
+        appendLine("fun ${CAbi.widget(moduleId, fn)}_widget(${rawSignature(params)}): ${RdmaComposablePolyfills.type(fn.returnType)} {")
         params.forEachIndexed { i, p ->
-            val converted = convertExpr(p, RdmaDefaultSupport.raw(i), cName)
-            val d = p.defaultValue
-            if (p is Param.Content && p.hasDefault && d != null) {
-                // Definite assignment so `{}` coerces against the declared `@Composable` type.
-                resolutions.append("    val ${p.name}: ${resolvedType(p)}\n")
-                resolutions.append("    if (${RdmaDefaultSupport.omitted(i)}) {\n")
-                resolutions.append("        ${p.name} = {}\n")
-                resolutions.append("    } else {\n")
-                resolutions.append("        ${p.name} = $converted\n")
-                resolutions.append("    }\n")
-            } else {
-                val resolved = if (p.hasDefault && d != null) {
-                    "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else $converted"
-                } else {
-                    converted
+            val raw = RdmaDefaultSupport.raw(i)
+            val converted = when (p) {
+                is Param.Content -> when (p.arity) {
+                    0 -> "rdmaRememberContent0($raw)"
+                    1 -> "rdmaRememberContent1($raw)"
+                    else -> error("Content lambda arity ${p.arity} is not supported (only 0 or 1)")
                 }
-                resolutions.append("    val ${p.name}: ${resolvedType(p)} = $resolved\n")
+                is Param.Callback -> if (p.arity == 0) "rdmaRememberCallback0($raw)" else {
+                    require(p.arity <= 3) { "Callback arity ${p.arity} is not supported (at most 3)" }
+                    "rdmaRememberCallback${p.arity}<${p.paramTypes.joinToString { refKotlinType(it) }}>($raw, \"${RdmaCallbackDescs.joined(p.paramTypes)}\")"
+                }
+                is Param.ListHandle -> {
+                    require(p.arity == 0) { "List callback arity ${p.arity} is not supported (only 0)" }
+                    "rdmaRememberCallbackList($raw.obj<List<Long>>())"
+                }
+                is Param.ListVal -> "$raw.obj<List<${refKotlinType(p.elemType)}>>()"
+                else -> convertExpr(p, raw)
             }
+            val default = p.defaultValue?.let(RdmaDefaultSupport::rewriteThis)
+            // Definite assignment preserves the expected type of a composable default lambda.
+            appendLine("    val ${p.name}: ${resolvedType(p)}")
+            if (p.hasDefault && default != null) {
+                appendLine("    if (${RdmaDefaultSupport.omitted(i)}) {")
+                appendLine("        ${p.name} = ($default)")
+                appendLine("    } else {")
+                appendLine("        ${p.name} = $converted")
+                appendLine("    }")
+            } else appendLine("    ${p.name} = $converted")
         }
-        val implArgs = params.joinToString(", ") { it.name }
-        return "fun $cName($sig)${if (fn.returnType.type is RdmaType.UnitType) "" else ": COpaquePointer?"} {\n$resolutions    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return "}${cName}_impl($implArgs)\n}\n"
-    }
-
-    /**
-     * A source-level `@Composable` trampoline to the kernel widget. The glue is compiled by the
-     * app's iOS compilation, where the kernel widget comes from a dependency in its source
-     * signature; the compose compiler lowers this trampoline (and its call of the widget), and
-     * [CAbiWidgetIrGenerator] calls the lowered trampoline from the C entry.
-     */
-    private fun trampoline(fn: RdmaFunctionInfo): String {
-        val params = classify(fn)
-        val cName = CAbi.widget(moduleId, fn)
-        val sig = params.joinToString(", ") { "${it.name}: ${resolvedType(it)}" }
-        val args = params.joinToString(", ") { "${it.name} = ${it.name}" }
-        return "@Composable\nfun ${cName}_widget($sig): ${RdmaComposablePolyfills.type(fn.returnType)} {\n    return ${fn.qualifiedName}($args)\n}\n"
-    }
-
-    private fun implStub(fn: RdmaFunctionInfo): String {
-        val params = classify(fn)
-        val cName = CAbi.widget(moduleId, fn)
-        val sig = params.joinToString(", ") { "${it.name}: ${resolvedType(it)}" }
-        return "fun ${cName}_impl($sig)${if (fn.returnType.type is RdmaType.UnitType) "" else ": COpaquePointer?"} {\n    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return null"}\n}\n"
+        appendLine("    return ${fn.qualifiedName}(${params.joinToString { "${it.name} = ${it.name}" }})")
+        appendLine("}")
     }
 
     private fun resolvedType(p: Param): String = when (p) {
@@ -311,14 +258,14 @@ import kotlinx.cinterop.toKString
         is Param.ListHandle -> "List<() -> Unit>"
     }
 
-    private fun convertExpr(p: Param, raw: String, cName: String): String = when (p) {
+    private fun convertExpr(p: Param, raw: String): String = when (p) {
         is Param.Value -> when {
             p.nullableString -> "$raw?.toKString()"
             p.jvmType == "kotlin.String" -> "rdmaToKString($raw)"
             else -> raw
         }
         is Param.Ref -> "$raw.obj<${p.fqn}>()"
-        is Param.Content, is Param.Callback, is Param.ListVal, is Param.ListHandle -> "${cName}_arg_${p.name}($raw)"
+        else -> error("Function/list arguments are resolved in the composition")
     }
 
     private fun registration(index: Int, widgets: List<RdmaFunctionInfo>): String {

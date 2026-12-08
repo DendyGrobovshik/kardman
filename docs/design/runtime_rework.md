@@ -625,8 +625,9 @@ member accesses from native callers. Class methods are not replaced independentl
   ([suspend.md](../internals/suspend.md#dynamic-implementations)).
 - Composable slots normalize user arguments, hidden default masks and the active Composer.
   F/R use shared typed stubs and plugin state/effect rewrites, then the Compose compiler.
-  They use the existing native composition and preserve the actual result type. Changed
-  flags are conservative; no stability assumption or second Recomposer is introduced.
+  They use the existing native composition and preserve the actual result type. Native
+  changed masks are forwarded; the package call form retains unknown flags. Callback and
+  content Compose keys use their native values without canonicalizing JS wrappers.
   Native content runs on the UI thread. See
   [hotfix_slots.md](../internals/hotfix_slots.md#composable-replacements).
 

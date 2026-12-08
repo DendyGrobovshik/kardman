@@ -66,7 +66,8 @@ import org.jetbrains.kotlin.name.Name
  * }
  * ```
  *
- * Not hotfixed, the cost is a static load, a volatile load and a predictable branch.
+ * With backend optimization, the unpatched path is a static load, a volatile load
+ * and a predictable branch. Native Debug may retain an out-of-line accessor.
  * Composables use normalized arguments, defaults and the active Composer proxy.
  * Not slotted: ordinary function-typed parameters and any function-typed result.
  */
@@ -178,6 +179,10 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
                                 arguments[3] = irCall(pluginContext.irBuiltIns.arrayOf).apply {
                                     typeArguments[0] = anyN
                                     arguments[0] = irVararg(anyN, function.parameters.filter { it.name.asString().startsWith("\$default") }.map { irGet(it) })
+                                }
+                                arguments[4] = irCall(pluginContext.irBuiltIns.arrayOf).apply {
+                                    typeArguments[0] = anyN
+                                    arguments[0] = irVararg(anyN, function.parameters.filter { it.name.asString().startsWith("\$changed") }.map { irGet(it) })
                                 }
                             }
                         },

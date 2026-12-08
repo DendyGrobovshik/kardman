@@ -79,9 +79,49 @@ fun ReplacementComposableView(tag: String, seed: Int, onState: (Int) -> Unit, ac
     content(state.intValue)
 }
 
+// Stable native lambdas must not force the replacement body to run on parent ticks.
+@RDMA @Composable
+fun replacementComposableStable(tag: String, value: Int, callback: () -> Unit, content: @Composable () -> Unit) {
+    recordComposableProbe("stable-body-v1:$tag")
+    recordComposableProbe("stable-value:$tag:$value")
+    remember(callback) { recordComposableProbe("stable-remember:$tag") }
+    remember(content) { recordComposableProbe("stable-content-key:$tag") }
+    DisposableEffect(callback) {
+        recordComposableProbe("stable-effect:$tag")
+        onDispose { recordComposableProbe("stable-dispose:$tag") }
+    }
+    SideEffect { callback() }
+    content()
+}
+
+@RDMA @Composable
+fun NativeComposableSkipProbe() {
+    var value by remember { mutableIntStateOf(0) }
+    var tick by remember { mutableIntStateOf(0) }
+    val callback = remember { { recordComposableProbe("stable-callback:native") } }
+    val content: @Composable () -> Unit = { ComposableReplacementLeaf("stable-native") }
+    recordComposableProbe("stable-parent:native:$tick")
+    replacementComposableStable("native", value, callback, content)
+    LaunchedEffect(Unit) {
+        repeat(5) { delay(25); tick++ }
+        withTimeout(5000) { while (composableProbeCount("stable-parent:native:5") == 0) delay(10) }
+        delay(50)
+        val bodies = composableProbeCount("stable-body-v2:native")
+        check(bodies == 1) { "native stable child ran $bodies times for unchanged arguments" }
+        value = 1
+        withTimeout(5000) { while (composableProbeCount("stable-value:native:1") == 0) delay(10) }
+        check(composableProbeCount("stable-body-v2:native") == 2)
+        check(composableProbeCount("stable-remember:native") == 1) { "native callback remember key changed" }
+        check(composableProbeCount("stable-content-key:native") == 1) { "native content remember key changed" }
+        check(composableProbeCount("stable-effect:native") == 1) { "native callback effect restarted" }
+        recordComposableProbe("stable-finished:native")
+    }
+}
+
 // This native caller stays byte-for-byte unchanged when only its callees move to Hermes.
 @RDMA @Composable
 fun NativeComposableReplacementProbe() {
+    NativeComposableSkipProbe()
     var tag by remember { mutableStateOf("native-a") }
     var seed by remember { mutableIntStateOf(10) }
     var shown by remember { mutableStateOf(true) }
@@ -131,6 +171,8 @@ fun NativeComposableReplacementProbe() {
             await("launch-cancel:native-b")
             check(composableProbeCount("effect-start:native-a") == 1)
             check(composableProbeCount("effect-start:native-b") == 1)
+            phase = "stable child skipping"
+            await("stable-finished:native")
             println("COMPOSABLE_REPLACEMENT_NATIVE: OK")
         } catch (error: Throwable) {
             println("COMPOSABLE_REPLACEMENT_NATIVE_FAILED: $phase: ${error.message}")

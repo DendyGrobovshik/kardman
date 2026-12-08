@@ -593,30 +593,34 @@ jsi::Value rdmaWrapNativeFunction(jsi::Runtime& rt, JavaVM* jvm, jobject fn,
     if (arity > 3 || !g_composeCache.functionInvoke[arity]) {
         throw jsi::JSError(rt, "a kernel lambda with " + std::to_string(arity) + " parameters cannot cross (at most 3)");
     }
-    auto holder = std::make_shared<NativeObjectHolder>(jvm, env->NewGlobalRef(fn));
-    return jsi::Function::createFromHostFunction(
+    auto holder = std::make_shared<RdmaObjectNativeState>(jvm, env->NewGlobalRef(fn));
+    auto wrapped = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "rdmaKernelLambda"), (unsigned)arity,
         [holder, descs, resultDesc, arity](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-            JNIEnv* e = getEnv(holder->jvm);
+            JNIEnv* e = getEnv(holder->getJvm());
             if (!e) throw jsi::JSError(r, "no JNI environment on the Hermes thread");
             JniLocalFrame frame(e);
             jobject a[3] = {nullptr, nullptr, nullptr};
             for (int i = 0; i < arity; i++) {
-                a[i] = (size_t)i < count ? rdmaJsToJniTyped(e, r, holder->jvm, args[i], descs[(size_t)i]) : nullptr;
+                a[i] = (size_t)i < count ? rdmaJsToJniTyped(e, r, holder->getJvm(), args[i], descs[(size_t)i]) : nullptr;
                 checkAndThrowJs(e, r);
             }
             jmethodID invoke = g_composeCache.functionInvoke[arity];
             jobject res = nullptr;
             switch (arity) {
-                case 0: res = e->CallObjectMethod(holder->value, invoke); break;
-                case 1: res = e->CallObjectMethod(holder->value, invoke, a[0]); break;
-                case 2: res = e->CallObjectMethod(holder->value, invoke, a[0], a[1]); break;
-                default: res = e->CallObjectMethod(holder->value, invoke, a[0], a[1], a[2]); break;
+                case 0: res = e->CallObjectMethod(holder->getObject(), invoke); break;
+                case 1: res = e->CallObjectMethod(holder->getObject(), invoke, a[0]); break;
+                case 2: res = e->CallObjectMethod(holder->getObject(), invoke, a[0], a[1]); break;
+                default: res = e->CallObjectMethod(holder->getObject(), invoke, a[0], a[1], a[2]); break;
             }
             checkAndThrowJs(e, r);
             if (resultDesc.empty() || resultDesc == "kotlin.Unit") return jsi::Value::undefined();
-            return marshalByTypeDesc(r, holder->jvm, res, resultDesc);
+            return marshalByTypeDesc(r, holder->getJvm(), res, resultDesc);
         });
+    // Compose keys compare the native value, even when crossings create fresh JS wrappers.
+    // The function and its NativeState share one holder; no additional JNI root or registry.
+    wrapped.setNativeState(rt, holder);
+    return wrapped;
 }
 
 // A native content lambda executes on the UI thread, through the same rendezvous
@@ -624,28 +628,28 @@ jsi::Value rdmaWrapNativeFunction(jsi::Runtime& rt, JavaVM* jvm, jobject fn,
 static jsi::Value rdmaWrapNativeContent(jsi::Runtime& rt, jobject fn, const std::string& parameters) {
     if (!fn) return jsi::Value::null();
     auto* env = getEnv(g_composeCache.jvm);
-    auto holder = std::make_shared<NativeObjectHolder>(g_composeCache.jvm, env->NewGlobalRef(fn));
+    auto holder = std::make_shared<RdmaObjectNativeState>(g_composeCache.jvm, env->NewGlobalRef(fn));
     auto descs = rdmaContentDescs(parameters);
     if (descs.size() > 1) throw jsi::JSError(rt, "Native composable content supports zero or one argument");
-    return jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "nativeContent"), descs.size() + 2,
+    auto wrapped = jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "nativeContent"), descs.size() + 2,
         [holder, descs](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
-            auto* env = getEnv(holder->jvm);
+            auto* env = getEnv(holder->getJvm());
             JniLocalFrame frame(env);
             jobject value = nullptr;
             if (!descs.empty()) {
                 if (count == 0) throw jsi::JSError(r, "Missing native content argument");
-                jobject local = rdmaJsToJniTyped(env, r, holder->jvm, args[0], descs[0]);
+                jobject local = rdmaJsToJniTyped(env, r, holder->getJvm(), args[0], descs[0]);
                 value = local ? env->NewGlobalRef(local) : nullptr;
             }
             jobject composer = g_currentComposer;
             if (!composer) { if (value) env->DeleteGlobalRef(value); throw jsi::JSError(r, "No active native Composer"); }
             auto result = rdmaCallUi([holder, value, composer, arity = descs.size()] {
-                auto* e = getEnv(holder->jvm);
+                auto* e = getEnv(holder->getJvm());
                 const auto& boxes = boxJni(e);
                 jobject changed = e->CallStaticObjectMethod(boxes.integer, boxes.integerValueOf, 0);
                 jobject returned = arity == 0
-                    ? e->CallObjectMethod(holder->value, g_composeCache.functionInvoke[2], composer, changed)
-                    : e->CallObjectMethod(holder->value, g_composeCache.functionInvoke[3], value, composer, changed);
+                    ? e->CallObjectMethod(holder->getObject(), g_composeCache.functionInvoke[2], composer, changed)
+                    : e->CallObjectMethod(holder->getObject(), g_composeCache.functionInvoke[3], value, composer, changed);
                 RdmaResult error;
                 bool failed = captureJniError(e, error);
                 if (returned) e->DeleteLocalRef(returned);
@@ -655,6 +659,10 @@ static jsi::Value rdmaWrapNativeContent(jsi::Runtime& rt, jobject fn, const std:
             });
             return rdmaResultToJsi(r, result);
         });
+    // Compose keys compare the native value, even when crossings create fresh JS wrappers.
+    // The function and its NativeState share one holder; no additional JNI root or registry.
+    wrapped.setNativeState(rt, holder);
+    return wrapped;
 }
 
 static jsi::Value rdmaComposableArgument(jsi::Runtime& rt, jobject value, const std::string& desc) {
@@ -1389,7 +1397,19 @@ static jobject callJsTyped(jsi::Runtime& rt, const std::shared_ptr<jsi::Function
         jsi::Value result;
         auto proxy = makeComposerProxy(rt, composer);
         RdmaComposerProxyScope proxyScope(proxy);
-        try { result = fn->call(rt, jsArgs, proxy); }
+        jsi::Value changed = jsi::Value::undefined();
+        if (env->GetArrayLength(args) > 3) {
+            auto nativeChanged = static_cast<jobjectArray>(env->GetObjectArrayElement(args, 3));
+            const auto count = env->GetArrayLength(nativeChanged);
+            jsi::Array flags(rt, count);
+            for (jsize i = 0; i < count; ++i) {
+                jobject flag = env->GetObjectArrayElement(nativeChanged, i);
+                flags.setValueAtIndex(rt, i, unboxJni(env, rt, flag));
+                env->DeleteLocalRef(flag);
+            }
+            changed = std::move(flags);
+        }
+        try { result = fn->call(rt, jsArgs, proxy, changed); }
         catch (...) { g_inComposition = composing; setCurrentComposer(previous); throw; }
         g_inComposition = composing;
         setCurrentComposer(previous);
