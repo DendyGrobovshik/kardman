@@ -21,9 +21,9 @@ the proposed work queue.
 The backlog and audit in [runtime_rework.md](runtime_rework.md) retain historical
 context; an old unchecked item there is not evidence that the issue still exists.
 
-**Current focus:** widget Map and nullable primitive arguments (stage 2.2).
-**Verified:** state-write ordering and recomposition (stage 1) and Composable class
-methods (stage 2.1) on Android and iOS.
+**Current focus:** KardmanHost session ownership (stage 3) and release preparation (stage 4).
+**Verified:** state-write ordering, recomposition, Composable class methods and widget
+Map/nullable primitive arguments on Android and iOS.
 **Paused:** direct Flow/StateFlow and presentation creation.
 
 ## Destination
@@ -92,8 +92,11 @@ waits for recomposition. See [the state contract](../internals/compose_protocol.
    works with the V1 host and dynamic F, and with V2 baked in the host. Both native
    and plugin callers see the new body, access the receiver's state, and can omit
    a newly appended defaulted parameter. JVM checks also exercise the retained R.
-2. Close the agreed widget Map and nullable primitive gaps; recheck the supported
-   callback/content shapes and error diagnostics.
+2. Verified Map and nullable primitive widget arguments in the V1 host + F and V2
+   native host scenarios on Android and iOS. Both callers distinguish explicit null
+   from omission, with the same old plugin HBC. The probe crosses a nested Map and a
+   Long beyond the exact range of JS numbers. Nonnullable scalars keep the unboxed
+   call form.
 3. Collection spot checks passed on Android and iOS during stage 1. The stand verified
    exact entry removal with duplicate map values, equality/hash interoperability, paired
    entries and recomposition from a nested state-backed sublist. Keep the batched
@@ -106,6 +109,15 @@ waits for recomposition. See [the state contract](../internals/compose_protocol.
    may evaluate the old expression, including side effects, before dispatch. Appending
    trailing defaults and changing an existing expression are different scenarios.
 
+For ordinary and suspend calls, selecting the implementation before evaluating defaults
+would require the baked default-entry path to forward the original arguments and the
+omission mask. The selected implementation would evaluate its defaults once, in order,
+using the receiver and preceding arguments. A caller-supplied `null` would remain
+distinct from an omission. Composable slots already receive a mask before Compose
+evaluates its defaults. A host whose native entry has already computed the old default
+cannot recover the omission from the value it sends. This is a design item. The release
+gate and default dispatch policy have not changed.
+
 For other shapes (richer class APIs, ordinary function-valued dispatch slots, open-class
 override redesign), explicitly decide first-release scope. They must not enter the
 current task incidentally.
@@ -116,6 +128,14 @@ Define the host/session API and ownership before coding. A stop must dispose Kar
 composition subtrees, effects, background work, callbacks and native user-kernel state.
 It must not stop a Recomposer or services owned by the embedding app. Object/companion/
 top-level storage needs explicit compiler/runtime treatment. No live-state migration.
+
+The Android entry currently starts Hermes through `std::call_once`. Both platforms
+evaluate a staged batch in the existing runtime. A restart needs a separate process-level
+bridge installation and a session-level runtime. It needs to stop accepting new calls,
+dispose the UI and cancel session work while Hermes can still handle cleanup, then
+release JS references and destroy the runtime on its own thread. The next session may
+start after native kernel state is released. The public shape of resettable Kotlin
+state and the ownership of kernel-launched background work still need a decision.
 
 Test several screens and plugins compiled against different H in the same session,
 then stop/start with a new coherent bundle plan. Simultaneous independent sessions are
@@ -139,6 +159,12 @@ Re-audit older store/client findings instead of assuming they remain broken. Def
 which delivery/cache responsibilities ship in the SDK and which belong to the embedding
 app; production store deployment is a separate deliverable, not an incidental runtime fix.
 
+The store unit tests already cover host-only F selection, generation filtering and
+transitive R dependencies. The host integration still needs to exercise those paths with
+downloaded bytecode. Release preparation captures an analysis hash, but commit currently
+reads the source snapshot for future R from the live tree after writing the index and
+changelog. The snapshot must match the inputs used to prepare the release.
+
 ## Working discipline
 
 - One active item. Before implementation, state the contract, boundaries and acceptance
@@ -154,5 +180,5 @@ app; production store deployment is a separate deliverable, not an incidental ru
 - Direct Flow/StateFlow and presentation work remain paused as specified above. The
   separate application being rewritten on Kardman remains out of scope.
 
-**Immediate next action:** share ordinary Map and nullable primitive conversion with the
-widget bridge and verify explicit nulls and omitted defaults.
+**Immediate next action:** settle how native kernel code declares state owned by
+KardmanHost, and finish the release-source snapshot checks.

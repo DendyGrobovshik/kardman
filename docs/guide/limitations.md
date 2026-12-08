@@ -28,17 +28,14 @@ What does not work yet, in one place. Each item names the workaround where there
   `List<() -> Unit>` callbacks; their callbacks return `Unit`.
 - **Composable content parameters** support `@Composable () -> Unit` and
   `@Composable (Int) -> Unit`. This is narrower than arbitrary Kotlin function types.
-- **Widget parameters** have a separate conversion path: in particular, `Map` parameters
-  are not implemented there even though ordinary function parameters and composable
-  results support maps.
+- **Widget arguments** support `Map` with the ordinary collection bridge rules.
+  Nullable scalars preserve explicit `null`; an omitted argument takes its default.
 - **Direct `Flow` / `StateFlow` signatures** remain unsupported; explicit bridge adapters
   are a separate prototype.
 - **Enums** cannot be elements of a `List`/`Map`; `values()`/`entries` are not available
   in plugins.
 - **U+0000 in a `String` on iOS** — the iOS bridge passes strings as C strings, so a string
   containing U+0000 fails with an error instead of crossing (Android has no such limit).
-- **Nullable primitive widget parameters** (`Double?`, `Int?` in a `@Composable @RDMA`
-  function) cannot receive `null`; an omitted argument still takes its default.
 - **`suspend` methods cannot be `open`.**
 
 ## Plugin code

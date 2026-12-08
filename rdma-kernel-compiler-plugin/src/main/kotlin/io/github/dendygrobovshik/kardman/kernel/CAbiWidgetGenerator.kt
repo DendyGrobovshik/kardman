@@ -57,6 +57,7 @@ class CAbiWidgetGenerator(
             /** A `String?`: crosses as a null C string for `null`. */
             val nullableString: Boolean get() = nullable && jvmType == "kotlin.String"
         }
+        data class Boxed(override val name: String, val type: RdmaTypeRef, override val hasDefault: Boolean, override val defaultValue: String?) : Param()
         data class Ref(override val name: String, val fqn: String, val nullable: Boolean, override val hasDefault: Boolean = false, override val defaultValue: String? = null) : Param()
         data class Content(override val name: String, val arity: Int, override val hasDefault: Boolean = false, override val defaultValue: String? = null) : Param()
         data class Callback(override val name: String, val arity: Int, val paramTypes: List<RdmaTypeRef>, override val hasDefault: Boolean = false, override val defaultValue: String? = null) : Param()
@@ -64,12 +65,9 @@ class CAbiWidgetGenerator(
         data class ListHandle(override val name: String, val arity: Int, override val hasDefault: Boolean = false, override val defaultValue: String? = null) : Param()
 
         val idName: String get() = when (this) {
-            is Value -> name
-            is Ref -> name
             is Content -> name + "Id"
             is Callback -> name + "Id"
-            is ListVal -> name
-            is ListHandle -> name
+            else -> name
         }
     }
 
@@ -96,6 +94,9 @@ class CAbiWidgetGenerator(
             }
             p.type.type is RdmaType.Ref ->
                 Param.Ref(p.name, (p.type.type as RdmaType.Ref).fqn, p.type.nullable, p.hasDefault, p.defaultValue)
+            p.type.type is RdmaType.MapType ||
+                p.type.nullable && p.type.type is RdmaType.Primitive && valueFqn(p.type.type) != "kotlin.String" ->
+                Param.Boxed(p.name, p.type, p.hasDefault, p.defaultValue)
             else -> Param.Value(p.name, valueFqn(p.type.type), p.hasDefault, p.defaultValue, p.type.nullable)
         }
     }
@@ -255,6 +256,7 @@ import kotlinx.cinterop.toKString
 
     private fun resolvedType(p: Param): String = when (p) {
         is Param.Value -> kotlinType(p.jvmType) + if (p.nullableString) "?" else ""
+        is Param.Boxed -> RdmaComposablePolyfills.type(p.type)
         is Param.Ref -> "${p.fqn}${if (p.nullable) "?" else ""}"
         is Param.Content -> if (p.arity == 0) "@Composable () -> Unit" else "@Composable (Int) -> Unit"
         is Param.Callback -> if (p.arity == 0) "() -> Unit"
@@ -269,6 +271,10 @@ import kotlinx.cinterop.toKString
             p.jvmType == "kotlin.String" -> "rdmaToKString($raw)"
             else -> raw
         }
+        is Param.Boxed -> {
+            val valueType = RdmaComposablePolyfills.type(p.type.copy(nullable = false))
+            if (p.type.nullable) "$raw?.obj<$valueType>()" else "$raw!!.obj<$valueType>()"
+        }
         is Param.Ref -> "$raw.obj<${p.fqn}>()"
         else -> error("Function/list arguments are resolved in the composition")
     }
@@ -282,21 +288,14 @@ import kotlinx.cinterop.toKString
         return "\n@EagerInitialization\nprivate val _rdma_widgets_register_$index = run {\n$calls\n    Unit\n}\n"
     }
 
-    private fun cParamSig(p: Param): String = when (p) {
-        is Param.Value -> when (p.jvmType) {
-            "kotlin.String" -> "${p.idName}: CPointer<ByteVar>?"
-            else -> "${p.idName}: ${kotlinType(p.jvmType)}"
-        }
-        is Param.Ref -> "${p.idName}: COpaquePointer"
-        is Param.Content, is Param.Callback -> "${p.idName}: Long"
-        is Param.ListVal, is Param.ListHandle -> "${p.idName}: COpaquePointer"
-    }
+    private fun cParamSig(p: Param): String = "${p.idName}: ${cParamKotlinType(p)}"
 
     private fun cParamKotlinType(p: Param): String = when (p) {
         is Param.Value -> when (p.jvmType) {
             "kotlin.String" -> "CPointer<ByteVar>?"
             else -> kotlinType(p.jvmType)
         }
+        is Param.Boxed -> "COpaquePointer?"
         is Param.Ref -> "COpaquePointer"
         is Param.Content, is Param.Callback -> "Long"
         is Param.ListVal, is Param.ListHandle -> "COpaquePointer"
@@ -311,6 +310,7 @@ import kotlinx.cinterop.toKString
             "kotlin.Double", "kotlin.Float" -> "double"
             else -> "void*"
         }
+        is Param.Boxed -> "void*"
         is Param.Ref -> "void*"
         is Param.Content, is Param.Callback -> "int64_t"
         is Param.ListVal, is Param.ListHandle -> "void*"
@@ -367,6 +367,7 @@ $nsClose} // namespace rdma
 #include <RdmaPackageObject.h>
 #include <RdmaHostArgs.h>
 
+#include <memory>
 #include <string>
 
 namespace facebook {
@@ -437,6 +438,7 @@ $ownedCleanups                if (result.kind == RdmaResultKind::Error) return r
 
     private fun captureExpr(i: Int, p: Param): String = when (p) {
         is Param.Value -> if (p.nullableString) "cpp_p$i, null_p$i" else "cpp_p$i"
+        is Param.Boxed -> "cpp_p$i"
         is Param.Ref -> "cpp_p$i"
         is Param.Content, is Param.Callback -> "cpp_p$i"
         is Param.ListVal, is Param.ListHandle -> "cpp_p$i"
@@ -448,6 +450,7 @@ $ownedCleanups                if (result.kind == RdmaResultKind::Error) return r
             p.jvmType == "kotlin.String" -> "cpp_p$i.c_str()"
             else -> "cpp_p$i"
         }
+        is Param.Boxed -> "cpp_p$i"
         is Param.Ref -> "cpp_p$i"
         is Param.Content, is Param.Callback -> "cpp_p$i"
         is Param.ListVal, is Param.ListHandle -> "cpp_p$i"
@@ -458,6 +461,26 @@ $ownedCleanups                if (result.kind == RdmaResultKind::Error) return r
         fun maskLine() = if (guarded) "                if (args[$wire].isUndefined()) mask |= (1 << $i);\n" else ""
         fun notUndef() = if (guarded) "!args[$wire].isUndefined() && " else ""
         return when (p) {
+            is Param.Boxed -> {
+                val type = p.type.type
+                val hold = if (type is RdmaType.MapType) {
+                    // Ordinary map materialization lets the original JS value adopt the
+                    // handle. An empty immutable map has no proxy to own its temporary ref.
+                    val key = RdmaCallbackDescs.of(type.key)
+                    val value = RdmaCallbackDescs.of(type.value)
+                    "                void* cpp_p$i = nullptr;\n" +
+                        "                std::unique_ptr<void, decltype(&rdma_disposeStableRef)> owned_p$i(nullptr, rdma_disposeStableRef);\n" +
+                        "                if (count > $wire && !args[$wire].isUndefined() && !args[$wire].isNull()) {\n" +
+                        "                    auto obj = args[$wire].asObject(r);\n" +
+                        "                    cpp_p$i = rdmaMaterializeMapCAbi(r, obj, \"$key\", \"$value\");\n" +
+                        "                    if (!rdmaMapHandleOf(r, args[$wire])) owned_p$i.reset(cpp_p$i);\n" +
+                        "                }\n"
+                } else {
+                    "                void* cpp_p$i = count > $wire ? jsiToHandle(r, args[$wire], \"${RdmaCallbackDescs.of(p.type)}\") : nullptr;\n" +
+                        "                std::unique_ptr<void, decltype(&rdma_disposeStableRef)> owned_p$i(cpp_p$i, rdma_disposeStableRef);\n"
+                }
+                hold + maskLine()
+            }
             is Param.Value -> when (p.jvmType) {
                 "kotlin.String" ->
                     "                std::string cpp_p$i = count > $wire && ${notUndef()}args[$wire].isString() ? args[$wire].getString(r).utf8(r) : std::string();\n" +

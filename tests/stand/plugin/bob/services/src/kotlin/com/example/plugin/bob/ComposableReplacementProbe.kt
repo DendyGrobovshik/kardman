@@ -33,6 +33,7 @@ import com.example.kernel.internal.services.replacementComposableTitle
 import com.example.kernel.internal.services.replacementComposableExact
 import com.example.kernel.internal.services.replacementComposableNullable
 import com.example.kernel.internal.services.replacementComposableMap
+import com.example.kernel.internal.services.replacementComposableArguments
 import com.example.kernel.internal.services.replacementComposableCallback
 import com.example.kernel.internal.services.replacementComposableItems
 import com.example.kernel.internal.services.replacementComposableObject
@@ -49,8 +50,6 @@ import kotlinx.coroutines.*
     LaunchedEffect(Unit) {
         repeat(5) { step ->
             delay(25)
-            // Test five actual parent recompositions independently of the existing
-            // iOS queued-state-write limitation: tick++ can read a pending old value.
             tick = step + 1
             withTimeout(5000) {
                 while (composableProbeCount("stable-parent:plugin:${step + 1}") == 0) delay(10)
@@ -74,6 +73,14 @@ import kotlinx.coroutines.*
     NativeComposableReplacementProbe()
     val card = remember { ComposableReplacementCard(30).also { it.increment() } }
     check(card.label() == "composable-card-js-v2:61") { "plugin class composable result/default" }
+    val arguments = replacementComposableArguments(mapOf("n" to listOf(9007199254740993L, null)))
+    check(arguments == "arguments-v2:9007199254740993, null:7:true:1.5:2.5:9007199254740993") {
+        "plugin composable Map and defaults: $arguments"
+    }
+    val nulls = replacementComposableArguments(null, null, null, null, null, null)
+    check(nulls == "arguments-v2:null:null:null:null:null:null") { "plugin composable explicit nulls: $nulls" }
+    val supplied = replacementComposableArguments(emptyMap(), 0, false, 3.5, 4.5f, -1L)
+    check(supplied == "arguments-v2:null:0:false:3.5:4.5:-1") { "plugin composable supplied values: $supplied" }
     card.render("plugin")
     var tag by remember { mutableStateOf("plugin-a") }
     var seed by remember { mutableIntStateOf(10) }

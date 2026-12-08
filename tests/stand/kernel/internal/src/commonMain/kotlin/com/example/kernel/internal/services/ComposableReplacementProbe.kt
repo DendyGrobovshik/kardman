@@ -45,6 +45,16 @@ fun replacementComposableTitle(tag: String, seed: Int = 5): String {
 @RDMA @Composable fun replacementComposableNullable(present: Boolean): String? = if (present) "composable-native-v1" else null
 @RDMA @Composable fun replacementComposableItems(): List<Int> = listOf(1, 2)
 @RDMA @Composable fun replacementComposableMap(): Map<String, Int> = mapOf("version" to 1)
+@RDMA @Composable
+fun replacementComposableArguments(
+    values: Map<String, List<Long?>>?,
+    count: Int? = 7,
+    enabled: Boolean? = true,
+    scale: Double? = 1.5,
+    weight: Float? = 2.5f,
+    id: Long? = 9007199254740993L,
+): String = "arguments-v1:${values?.get("n")?.joinToString()}:$count:$enabled:$scale:$weight:$id"
+
 // Unchanged native endpoint exercises the static value-returning bridge too.
 @RDMA @Composable fun replacementComposableCallback(): (Int) -> Int = { it + 7 }
 
@@ -140,6 +150,12 @@ fun NativeComposableReplacementProbe() {
     NativeComposableSkipProbe()
     val card = remember { ComposableReplacementCard(20).also { it.increment() } }
     check(card.label() == "composable-card-js-v2:41") { "native class composable result/default" }
+    val arguments = replacementComposableArguments(mapOf("n" to listOf(9007199254740993L, null)))
+    check(arguments == "arguments-v2:9007199254740993, null:7:true:1.5:2.5:9007199254740993") {
+        "native composable Map and defaults: $arguments"
+    }
+    val nulls = replacementComposableArguments(null, null, null, null, null, null)
+    check(nulls == "arguments-v2:null:null:null:null:null:null") { "native composable explicit nulls: $nulls" }
     card.render("native")
     var tag by remember { mutableStateOf("native-a") }
     var seed by remember { mutableIntStateOf(10) }

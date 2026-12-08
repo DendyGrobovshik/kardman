@@ -57,6 +57,7 @@ class RdmaWidgetGenerator(
         abstract val defaultValue: String?
 
         data class Value(override val name: String, val jvmType: String, override val hasDefault: Boolean = false, override val defaultValue: String? = null, val nullable: Boolean = false) : Param()
+        data class Boxed(override val name: String, val type: RdmaTypeRef, override val hasDefault: Boolean, override val defaultValue: String?) : Param()
         data class Ref(override val name: String, val fqn: String, val nullable: Boolean, override val hasDefault: Boolean = false, override val defaultValue: String? = null) : Param()
         data class Content(override val name: String, val arity: Int, val paramTypes: List<RdmaTypeRef>, override val hasDefault: Boolean = false, override val defaultValue: String? = null) : Param()
         data class Callback(override val name: String, val arity: Int, val paramTypes: List<RdmaTypeRef>, override val hasDefault: Boolean = false, override val defaultValue: String? = null) : Param()
@@ -90,6 +91,8 @@ class RdmaWidgetGenerator(
             }
             p.type.type is RdmaType.Ref ->
                 Param.Ref(p.name, (p.type.type as RdmaType.Ref).fqn, p.type.nullable, p.hasDefault, p.defaultValue)
+            p.type.type is RdmaType.MapType || p.type.nullable && isPrimitive(valueFqn(p.type.type)) ->
+                Param.Boxed(p.name, p.type, p.hasDefault, p.defaultValue)
             else -> Param.Value(p.name, valueFqn(p.type.type), p.hasDefault, p.defaultValue, p.type.nullable)
         }
     }
@@ -151,6 +154,18 @@ class RdmaWidgetGenerator(
 
     private fun Param.jniType(): String = when (this) {
         is Param.Value -> jniType(jvmType)
+        is Param.Boxed -> when (val t = type.type) {
+            is RdmaType.MapType -> "Ljava/util/Map;"
+            is RdmaType.Primitive -> when (t.fqn) {
+                "kotlin.Int" -> "Ljava/lang/Integer;"
+                "kotlin.Long" -> "Ljava/lang/Long;"
+                "kotlin.Boolean" -> "Ljava/lang/Boolean;"
+                "kotlin.Double" -> "Ljava/lang/Double;"
+                "kotlin.Float" -> "Ljava/lang/Float;"
+                else -> error("Unsupported boxed widget argument ${t.fqn}")
+            }
+            else -> error("Unsupported boxed widget argument $t")
+        }
         is Param.Ref -> refJniType(fqn)
         is Param.Content, is Param.Callback -> "J" // block id is a Long
         is Param.ListVal, is Param.ListHandle -> "Ljava/util/List;"
@@ -243,6 +258,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
         // raw must be the primitive itself: an omitted argument arrives as 0 and the
         // mask selects the default.
         is Param.Value -> if (isPrimitive(p.jvmType)) kotlinType(p.jvmType) else "${kotlinType(p.jvmType)}?"
+        is Param.Boxed -> RdmaComposablePolyfills.type(p.type.copy(nullable = true))
         is Param.Ref -> "${p.fqn}?"
         is Param.Content, is Param.Callback -> "Long" // block id
         is Param.ListVal -> "List<${listKotlinType(p.elemFqn)}>?"
@@ -252,6 +268,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
     /** The Kotlin type of a parameter's resolved value (default applied). */
     private fun resolvedType(p: Param): String = when (p) {
         is Param.Value -> "${kotlinType(p.jvmType)}${if (p.nullable) "?" else ""}"
+        is Param.Boxed -> RdmaComposablePolyfills.type(p.type)
         is Param.Ref -> "${p.fqn}${if (p.nullable) "?" else ""}"
         is Param.Content -> "@Composable ${lambdaType(p.arity, p.paramTypes)}"
         is Param.Callback -> lambdaType(p.arity, p.paramTypes)
@@ -302,7 +319,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
         // omits a value without a default gets a loud error instead of a null leak.
         val rawOrAssert = if (resolvedNullable(p) || (p is Param.Value && isPrimitive(p.jvmType))) raw else "$raw!!"
         val converted = when (p) {
-            is Param.Value, is Param.Ref, is Param.ListVal -> rawOrAssert
+            is Param.Value, is Param.Boxed, is Param.Ref, is Param.ListVal -> rawOrAssert
             // Composition-owned block lambdas (docs/design/runtime_rework.md §4.4): the
             // holder is remembered by block id, so a stable plugin lambda yields the
             // same Kotlin lambda (the widget can be skipped) and a replaced one is
@@ -330,6 +347,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
 
     private fun resolvedNullable(p: Param): Boolean = when (p) {
         is Param.Value -> p.nullable
+        is Param.Boxed -> p.type.nullable
         is Param.Ref -> p.nullable
         is Param.ListVal -> p.nullable
         is Param.ListHandle -> p.nullable
@@ -439,6 +457,9 @@ $nsClose} // namespace rdma
             }
         }.joinToString("")
         val changedArgs = changedCallArgs(if (hasDefaults) arity + 1 else arity)
+        val boxedDeleter = if (params.any { it is Param.Boxed }) {
+            "                const auto deleteGlobal = [e](jobject ref) { e->DeleteGlobalRef(ref); };\n"
+        } else ""
         val functionResult = fn.returnType.type as? RdmaType.FunctionType
         val jsResult = when {
             fn.returnType.type is RdmaType.UnitType -> "return jsi::Value::undefined();"
@@ -457,15 +478,15 @@ $nsClose} // namespace rdma
                 const RdmaHostArgs args(r, argv, count, ${fn.requiredWidgetArguments});
                 JNIEnv* e = getEnv(jvm);
                 if (!e) return jsi::Value::undefined();
-${if (hasDefaults) "                int mask = 0;\n" else ""}$extractions
+${if (hasDefaults) "                int mask = 0;\n" else ""}$boxedDeleter$extractions
                 jobject composer = g_currentComposer;
                 RdmaResult result = rdmaCallUi([jvm, composer$captureList]() -> RdmaResult {
                     JNIEnv* e = getEnv(jvm);
                     if (!e) return RdmaResult::undefined();
                     ${if (fn.returnType.type is RdmaType.UnitType) "e->CallStaticVoidMethod" else "jobject returned = e->CallStaticObjectMethod"}(g_widgetCache.entriesClass, g_widgetCache.widget_${fn.jniId}, ${callArgs}composer, $changedArgs);
                     RdmaResult err;
-                    if (captureJniError(e, err)) return err;
-$cleanups
+                    bool failed = captureJniError(e, err);
+$cleanups                    if (failed) return err;
                     ${if (fn.returnType.type is RdmaType.UnitType) "return RdmaResult::undefined();" else "jobject global = returned ? e->NewGlobalRef(returned) : nullptr; if (returned) e->DeleteLocalRef(returned); return RdmaResult::hostValue(global, \"${RdmaCallbackDescs.of(fn.returnType)}\");"}
                 });
                 if (result.kind == RdmaResultKind::Error) return rdmaResultToJsi(r, result);
@@ -478,6 +499,7 @@ $cleanups
 
     private fun captureExpr(i: Int, p: Param): String = when (p) {
         is Param.Value -> if (p.jvmType == "kotlin.String") "j_p${i}g" else "cpp_p$i"
+        is Param.Boxed -> "cpp_p$i = owned_p$i.get()"
         is Param.Ref -> "cpp_p$i"
         is Param.Content, is Param.Callback -> "cpp_p$i"
         is Param.ListVal, is Param.ListHandle -> "cpp_p$i"
@@ -485,6 +507,7 @@ $cleanups
 
     private fun callArgExpr(i: Int, p: Param): String = when (p) {
         is Param.Value -> if (p.jvmType == "kotlin.String") "j_p${i}g" else "cpp_p$i"
+        is Param.Boxed -> "cpp_p$i"
         is Param.Ref -> "cpp_p$i"
         is Param.Content, is Param.Callback -> "cpp_p$i"
         is Param.ListVal, is Param.ListHandle -> "cpp_p$i"
@@ -495,6 +518,14 @@ $cleanups
         fun maskLine() = if (guarded) "                if (args[$wire].isUndefined()) mask |= (1 << $i);\n" else ""
         fun notUndef() = if (guarded) "!args[$wire].isUndefined() && " else ""
         return when (p) {
+            is Param.Boxed -> {
+                val desc = RdmaCallbackDescs.of(p.type)
+                "                std::unique_ptr<_jobject, decltype(deleteGlobal)> owned_p$i(nullptr, deleteGlobal);\n" +
+                    "                if (count > $wire) {\n" +
+                    "                    jobject local = rdmaJsToJniTyped(e, r, jvm, args[$wire], \"$desc\");\n" +
+                    "                    if (local) { owned_p$i.reset(e->NewGlobalRef(local)); e->DeleteLocalRef(local); }\n" +
+                    "                }\n" + maskLine()
+            }
             is Param.Value -> when (p.jvmType) {
                 "kotlin.String" ->
                     "                jstring j_p$i = nullptr;\n" +
