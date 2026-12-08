@@ -34,14 +34,14 @@ parameter stripped) and generates a plain wrapper per function or method
 
 ```kotlin
 fun _fetchAsync(completionId: Long, url: String) {
-    RdmaSuspendScope.launch {
+    RdmaSuspend.launch(completionId) {
         try { completeResult(completionId, fetch(url)) }
         catch (t: Throwable) { completeError(completionId, t) }
     }
 }
 ```
 
-`RdmaSuspendScope` is framework-owned (`SupervisorJob() + Dispatchers.Default`); the body
+`RdmaSuspend` owns the scope (`SupervisorJob() + Dispatchers.Default`); the body
 chooses its real dispatcher with `withContext`. The bridge exposes it as
 `RDMA._<name>Async` (methods: `RDMA._<Class>_<m>Async(id, self, …)`).
 
@@ -60,16 +60,64 @@ chooses its real dispatcher with `withContext`. The bridge exposes it as
 ## Cancellation
 
 The stub waits in `suspendCancellableCoroutine`. When the plugin coroutine is cancelled,
-`invokeOnCancellation` calls `RDMA.cancelContinuation(id)`; the runtime calls
-`RdmaSuspend.cancel(id)`, which cancels the `Job` that `RdmaSuspend.launch(completionId)`
-recorded for the call. The kernel coroutine stops at its next suspension point; its
-completion (with `CancellationException`) still frees the continuation block, and the
-plugin ignores it because its continuation is already cancelled. A host without
-`cancelContinuation` lets the call finish.
+`invokeOnCancellation` calls `RDMA.cancelContinuation(id)`. The runtime immediately removes
+the JS callbacks and descriptor, then calls `RdmaSuspend.cancel(id)` to cancel the recorded
+native `Job`. Cancellation before the body starts still reports native termination and
+releases the job. A late native result/error is discarded, including its native handle.
+
+An already-cancelled stub does not enter the native async export. The export also rejects
+an id removed by cancellation, and the Kotlin wrapper checks again after argument/default
+evaluation, before registering the job. This covers reentrant cancellation during argument
+preparation without retaining cancellation tombstones. Synchronous startup errors release
+the JS entry before propagating. A host without `cancelContinuation` lets a started call
+finish.
+
+## Dynamic implementations
+
+Top-level suspend functions use the same FQN slot cells as ordinary functions. A nonzero
+cell tail-calls `rdmaSlotInvokeSuspend<T>`; the original body runs when the cell is empty.
+Arguments are allocated only in the replacement branch. The generic tail call avoids an
+extra caller coroutine frame for a function that otherwise returns immediately.
+
+The runtime waits in `suspendCancellableCoroutine`, retaining the native continuation on
+the native side. A low-priority Hermes task invokes the installed async wrapper. Kotlin/JS
+launches the actual suspend body and reports its outcome through `RDMA.completeSuspend`.
+The caller's native dispatcher resumes its continuation; no native thread waits for JS.
+Ordinary errors become `RdmaException`, with the remote stack and cause chain. Cancellation
+is an explicit control flag and becomes a local `CancellationException` in either runtime.
+
+Completion IDs have disjoint ownership: positive IDs identify waiting JS continuations;
+negative IDs identify waiting native continuations. Each terminal result/error or caller
+cancellation removes the native record once. A queued start holds a weak reference, so
+cancellation before dispatch releases its callback and native argument roots immediately.
+Late results are discarded before marshalling.
+
+The F/R bundle also installs a wrapper under the existing package-level async entry, so
+plugins call the JS implementation directly. There is no JS → native → JS detour. External
+suspend dependencies in a polyfill read their current package entry at each call.
+
+Suspend methods preserve whole-class replacement: their object and instance state belong
+to the replacement class in Hermes. Native shells forward asynchronously through the
+instance dispatcher and retain their holder while suspended. Methods/properties that were
+not changed still use that same replacement instance.
+
+Cancellation is forwarded to the executing runtime. **The caller does not wait for remote
+`finally` blocks.** Hermes processes a cancellation request on its event loop; cancellation
+remains cooperative. Remote cleanup may finish after the local coroutine has ended. This
+is the same rule as the existing JS → native channel.
+
+The release history records both SDK suspend support and per-function native slot support.
+Dynamic replacement is rejected for supported hosts lacking either. Hosts with identical
+source hashes but different bridge capabilities are different native states for F planning.
+Changing a published callable between ordinary and suspend form is an incompatible ABI
+change. Adding a supported trailing defaulted parameter remains compatible.
 
 ## Limits
 
 - `suspend` methods cannot be `open`; the plugin cannot pass its own `suspend` functions to
   the kernel.
-- `suspend` functions are not hotfixable yet (no slot): a native caller would need to
-  suspend on a JS result ([hotfix_slots.md](hotfix_slots.md)).
+- Native slots retain the existing restrictions on function-valued parameters/results and
+  class shapes; source still has to compile against the shared JS runtime.
+- Changes to existing native default-argument expressions are a separate design issue:
+  the baked `$default` dispatcher evaluates them before entering the slot, including any
+  side effects. This work does not change that dispatch or its release policy.

@@ -71,6 +71,7 @@ dependencies {
     implementation(libs.hermes.android)
     implementation(libs.soloader)
     implementation(libs.compose.runtime)
+    testImplementation(libs.kotlin.testJunit)
 }
 
 afterEvaluate {

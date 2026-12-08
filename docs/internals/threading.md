@@ -40,7 +40,7 @@ UI thread                                   Hermes thread
 ```
 
 The Hermes thread runs an event loop over two JS queues — **high** (composition, init) and
-**low** (callbacks, continuations, timers, block releases, background calls) — plus a timer
+**low** (posted work, continuations, timers, block releases, background calls) — plus a timer
 heap. The API (`include/RdmaRendezvous.h`, `common/RdmaRendezvous.cpp`):
 
 | Function | From | Does |
@@ -63,8 +63,10 @@ therefore correct and cannot deadlock.
 
 - A task run on the Hermes thread while it waits inside a native call, on behalf of that
   call, is a **nested** task; a task taken from the loop when the thread is idle is a
-  **top-level** task. The low queue runs only as top-level tasks, so callbacks and
-  background calls never run in the middle of a composition.
+  **top-level** task. The low queue runs only as top-level tasks, so posted work and
+  background calls never run in the middle of a composition. An ordinary callback,
+  including Unit, uses `rdmaCallJsBlocking`: inline on Hermes, reentrant from UI,
+  queued and waited for from a background thread.
 - `rdmaCallUi` is legal only while the UI thread is already at the boundary (inside
   `rdmaCallJs`). This is asserted in debug builds; in release it returns `undefined`
   instead of blocking forever. So a coroutine running asynchronously in the plugin must

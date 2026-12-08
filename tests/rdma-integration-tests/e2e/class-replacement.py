@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Verify a V1 host/plugin with the prepared V2 class replacement on either platform.
+"""Verify native and plugin callers use V2 on either platform.
+
+Use a V1 host with replacement.hbc or a V2 native host without that bundle.
 
 Android requires ANDROID_SERIAL pointing to a dedicated booted test emulator.
 iOS creates and removes its own temporary simulator. Run prepare-class-replacement.sh
@@ -13,19 +15,31 @@ import subprocess
 import sys
 import time
 
-platform, folder = sys.argv[1:]
+platform, folder = sys.argv[1:3]
+scenario = sys.argv[3] if len(sys.argv) > 3 else "class"
 work = Path(folder).resolve()
 bundle = work / 'replacement.hbc'
-markers = ('CLASS_REPLACEMENT_UI: OK', 'CLASS_REPLACEMENT: OK',
-           'CLASS_REPLACEMENT_INIT: class-hermes-v2')
+if scenario == "suspend":
+    markers = ('SUSPEND_REPLACEMENT_NATIVE: OK', 'SUSPEND_REPLACEMENT_PLUGIN: OK',
+               'SUSPEND_CLASS_INIT: suspend-js-v2')
+    screen = 'bob:services/suspend-replacement'
+    forbidden = 'SUSPEND_CLASS_INIT: suspend-native-v1'
+else:
+    assert scenario == "class"
+    markers = ('CLASS_REPLACEMENT_UI: OK', 'CLASS_REPLACEMENT: OK',
+               'CLASS_REPLACEMENT_INIT: class-hermes-v2')
+    screen = 'bob:services/class-replacement'
+    forbidden = 'CLASS_REPLACEMENT_INIT: class-native-v1'
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=kwargs.pop('check', True), timeout=kwargs.pop('timeout', 60), **kwargs)
 
 def assert_log(text):
+    failures = [line for line in text.splitlines() if "JS(error):" in line and "suspend plugin:" in line]
+    assert not failures, "\n".join(failures)
     for marker in markers:
         assert marker in text, 'Missing ' + marker
-    assert 'CLASS_REPLACEMENT_INIT: class-native-v1' not in text, 'Old native initializer ran'
+    assert forbidden not in text, 'Old native initializer ran'
 
 if platform == 'android':
     serial = os.environ['ANDROID_SERIAL']
@@ -36,15 +50,16 @@ if platform == 'android':
     adb('shell', 'am', 'force-stop', 'org.example')
     # This is the stand test app; reset its dev bundles before the cold-start test.
     adb('shell', 'pm', 'clear', 'org.example')
-    adb('push', str(bundle), '/data/local/tmp/rdma-class-replacement.hbc')
-    adb('shell', 'run-as', 'org.example', 'mkdir', '-p', 'files/rdma')
-    adb('shell', 'run-as', 'org.example', 'cp', '/data/local/tmp/rdma-class-replacement.hbc', 'files/rdma/replacement.hbc')
+    if bundle.exists():
+        adb('push', str(bundle), '/data/local/tmp/rdma-class-replacement.hbc')
+        adb('shell', 'run-as', 'org.example', 'mkdir', '-p', 'files/rdma')
+        adb('shell', 'run-as', 'org.example', 'cp', '/data/local/tmp/rdma-class-replacement.hbc', 'files/rdma/replacement.hbc')
     adb('logcat', '-c')
-    adb('shell', 'am', 'start', '-W', '-n', 'org.example/.MainActivity', '--es', 'rdmaScreen', 'bob:services/class-replacement')
+    adb('shell', 'am', 'start', '-W', '-n', 'org.example/.MainActivity', '--es', 'rdmaScreen', screen)
     text = ''
     for _ in range(120):
         text = adb('logcat', '-d', capture_output=True, text=True).stdout
-        if all(marker in text for marker in markers) or 'FATAL EXCEPTION:' in text or 'Fatal signal' in text:
+        if all(marker in text for marker in markers) or 'FATAL EXCEPTION:' in text or 'Fatal signal' in text or 'JS(error): IllegalStateException: suspend plugin:' in text:
             break
         time.sleep(.5)
     (work / 'android.log').write_text(text)
@@ -65,16 +80,16 @@ elif platform == 'ios':
         data = Path(sim('get_app_container', device, app_id, 'data', capture_output=True, text=True).stdout.strip())
         target = data / 'Documents/rdma'
         target.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(bundle, target / 'replacement.hbc')
+        if bundle.exists(): shutil.copy2(bundle, target / 'replacement.hbc')
         log = work / 'ios.log'
         with log.open('w') as output:
             proc = subprocess.Popen(['xcrun', 'simctl', 'launch', '--console-pty', device, app_id],
-                env=dict(os.environ, SIMCTL_CHILD_RDMA_SCREEN='bob:services/class-replacement'),
+                env=dict(os.environ, SIMCTL_CHILD_RDMA_SCREEN=screen),
                 stdout=output, stderr=subprocess.STDOUT)
         for _ in range(120):
             time.sleep(.5)
             text = log.read_text(errors='replace')
-            if all(marker in text for marker in markers) or proc.poll() is not None:
+            if all(marker in text for marker in markers) or proc.poll() is not None or 'JS(error): IllegalStateException: suspend plugin:' in text:
                 break
         assert_log(text)
     finally:
@@ -85,4 +100,4 @@ elif platform == 'ios':
         sim('delete', device)
 else:
     raise ValueError('Expected android or ios')
-print('PASS ' + platform + ' whole-class replacement')
+print('PASS ' + platform + ' ' + scenario + ' replacement')

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
+import org.jetbrains.kotlin.gradle.plugin.mpp.TestExecutable
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -44,6 +45,10 @@ kotlin {
         }
         iosMain.dependencies {
             implementation(libs.compose.runtime)
+        }
+        iosSimulatorArm64Test {
+            kotlin.srcDir("../rdma-runtime/src/test/kotlin")
+            dependencies { implementation(kotlin("test")) }
         }
     }
 
@@ -109,6 +114,14 @@ kotlin {
                 "-lrdma_core",
                 "-F${hermesFramework.asFile.parentFile.absolutePath}",
                 "-framework", "hermesvm",
+            )
+            linkTaskProvider.configure { dependsOn(buildCpp) }
+        }
+        binaries.withType<TestExecutable>().configureEach {
+            linkerOpts(
+                "-L${cppBuildDir.get().asFile.absolutePath}", "-lrdma_core",
+                "-F${hermesFramework.asFile.parentFile.absolutePath}", "-framework", "hermesvm",
+                "-rpath", hermesFramework.asFile.parentFile.absolutePath,
             )
             linkTaskProvider.configure { dependsOn(buildCpp) }
         }

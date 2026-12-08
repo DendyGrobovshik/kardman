@@ -601,7 +601,7 @@ is typed exactly like plugin code. Polyfills for classes remain out of scope.
 
 ### 6.1 Scope
 
-Top-level non-suspend, non-composable `@RDMA` functions without function-typed
+Top-level non-composable `@RDMA` functions, including suspend functions, without function-typed
 parameters/results have native dispatch slots. Final scalar-API classes additionally
 support whole-class replacement (§6.5), including construction and public/internal
 member accesses from native callers. Class methods are not replaced independently.
@@ -617,8 +617,10 @@ member accesses from native callers. Class methods are not replaced independentl
   Not hotfixed: a static load, a volatile load and a predictable branch.
 - A cell registers itself with the runtime by FQN (C++ registry on Android, `RdmaSlots`
   on iOS); `RDMA.installSlot` fills it. Either may come first.
-- Slotted today: top-level `@RDMA` functions that are not `@Composable`, not `suspend`
-  and have no function-typed parameter or result (§11).
+- Slotted today: top-level `@RDMA` functions, including suspend functions, that are not
+  `@Composable` and have no function-typed parameter or result. Suspend slots tail-call
+  an asynchronous runtime helper; the caller releases its thread and resumes on its
+  dispatcher ([suspend.md](../internals/suspend.md#dynamic-implementations)).
 
 ### 6.3 Registration
 
@@ -679,7 +681,8 @@ without breaking §2.6; it makes it loud (timeout). Mitigations:
 
 Remaining costs, documented for users: **latency** (the call waits until the Hermes
 thread is free) and **pool exhaustion** (many background threads waiting at once).
-`suspend` callables will suspend instead of blocking once they are slotted (§11).
+`suspend` callables use the asynchronous channel and release their calling thread;
+these blocking-call costs apply to ordinary functions.
 
 **Rejected: borrowing the runtime (D6).** A waiting background thread would execute the
 hotfix's JS itself while the Hermes thread is parked in native code. It would untangle
@@ -803,14 +806,16 @@ against the stubs) is designed and done afterwards (§11).
 
 A dynamic release ships changed symbols as F polyfills. Per §2.7 a symbol may be
 hotfixed only if every call site can run the new version. The kernel indexer marks each
-declaration `hotfixable`: today that is a top-level `@RDMA` function that is not
-`suspend`, not `@Composable` and has no function-typed parameter or result. Supported
+declaration `hotfixable`: today that is a top-level `@RDMA` function, ordinary or
+suspend, that is not `@Composable` and has no function-typed parameter or result. Supported
 whole-class entries also pass when every target native H has the class bridge (§6.5). A dynamic
 release whose polyfill entries include a symbol that existed before (`modify` — directly
 changed or through its private closure) and is not hotfixable is rejected with a message
 naming the symbol and the reason; such a change needs a static release. Added symbols
 (`add`) are not affected: they have no native call sites on older hosts. The gate relaxes
-as coverage grows (§11).
+as coverage grows (§11). Suspend implementations additionally require the completion
+bridge and, for existing top-level functions, a suspend slot in every target native H.
+The release gate checks the historical capabilities, not just the current compiler.
 
 ## 7. Stage 5 — bring-up, verification, tests
 
@@ -855,7 +860,7 @@ as coverage grows (§11).
 | 3.3 | JVM pass reduced to Compose entry points + `open`-class subclassing; `is`/`as` error; enum `when` `else`; contract | **done:** `RdmaPluginCheckers.kt`, `RdmaPluginTransformState.kt` |
 | 3.4 | Polyfills on stubs | deferred: kernel polyfills are compiled separately and unchanged |
 | 3.5 | Docs (`codegen.md`, `architecture.md`, `modules_architecture.md`, `features.md`, `types.md`, `contribution.md`) | **done**; `toolchain_compatibility.md` per D2 is not needed — the call form stays v1 |
-| 4.1 | Slot cells + IR prologue | **done:** `RdmaSlotTransformer.kt`; cells generated per module package by `RdmaKernelGradlePlugin.kt`; registry in `RdmaCompose.cpp` (Android) and `RdmaSlots.kt` (iOS). Slotted: top-level non-composable, non-suspend functions without function-typed parameters/results |
+| 4.1 | Slot cells + IR prologue | **done:** `RdmaSlotTransformer.kt`; cells generated per module package by `RdmaKernelGradlePlugin.kt`; registry in `RdmaCompose.cpp` (Android) and `RdmaSlots.kt` (iOS). Slotted: top-level non-composable functions, ordinary or suspend, without function-typed parameters/results |
 | 4.2 | `installSlot`, native→JS invokers, any-thread blocking call | **done for the Hermes and UI threads**; other threads: plan §6.7 (D5 = B) |
 | 4.3 | Polyfill registration with feature detection | **done:** `RDMA.installSlot` guarded by presence (`RdmaPolyfillMaterializer.kt`) |
 | 4.4 | `compatibility.md §6.4` | pending approval |
@@ -952,9 +957,9 @@ once when its block was a remembered lambda (Android).
 | ~~Identity keys for `changed(object)`~~ | **done (2026-11-19):** the composer proxy passes kernel objects and states as themselves and other JS objects as `JsIdentityKey(id)` (a per-runtime `WeakMap`), for `changed` and effect keys, on both platforms ([compose_protocol.md](../internals/compose_protocol.md#object-keys)). Containers, plugin composables with object parameters, `remember(obj)` and object effect keys now skip as in Compose. Plugin objects compare by identity, not `equals` |
 | `StateFlow` / `Flow` across the bridge | Prototype kernel-owned and plugin-owned flows together. See [the pre-release plan](#12-pre-release-plan). |
 | Plugin subclassing redesign (paused, 2026-11-19) | Overrides compiled as real Kotlin functions with parameters (today: expression-body text without parameters), so native callers can pass arguments to an override (§6.7 step 3) |
-| Full hotfix coverage (§2.7): polyfills compiled against the stubs, then `suspend`, lambdas, widgets, properties/statics | Every kind of symbol runs its new version everywhere; each item gets a short design first. Today a `suspend`/lambda hotfix does not even reach JS callers (wrong call form) |
+| Remaining hotfix coverage (§2.7): polyfills compiled against the stubs, lambdas, widgets, properties/statics | Every kind of symbol runs its new version everywhere; each item gets a short design first. Suspend callables are supported; function-valued signatures and widgets remain outside the supported subset |
 | Whole-class updates beyond the initial subset (§6.5) | Final scalar-API classes are implemented. Inheritance, custom equality, richer member types and activation with existing instances remain separate work |
-| Slots for `suspend` callables | Needs the reverse async path (JS result → suspended native caller); first in line after the above |
+| ~~Slots for `suspend` callables~~ | **done (2026-12-08):** native callers await a JS completion without blocking; ordinary and suspend methods share whole-class replacement. Android/iOS tests cover old native + new F and new native + old plugin. Cancellation forwards without joining remote `finally` |
 | Slots for callables with function-typed parameters/results | Needs kernel → JS lambda marshalling |
 | Slots for widgets | Needs a JS composable inside a kernel-driven composition |
 | `is`/`as` against kernel types (§5.5) | Old hosts would still answer `false`; tied to versioning the call form (D2) |

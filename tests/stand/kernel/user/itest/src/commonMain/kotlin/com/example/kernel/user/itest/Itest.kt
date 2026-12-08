@@ -36,8 +36,8 @@ fun itestThrow(message: String): String {
 }
 
 /**
- * Fire-and-forget lambda invocation (design §5.1: callback/lambda has no host
- * frame). A throwing block is delivered through the uncaught-exception path.
+ * Ordinary synchronous lambda invocation. The historical fixture name predates
+ * synchronous Unit semantics; exceptions return through this native frame.
  */
 @RDMA
 fun itestFireAndForget(block: () -> Unit) {

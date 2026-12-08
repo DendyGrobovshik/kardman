@@ -63,8 +63,10 @@ What does not work yet, in one place. Each item names the workaround where there
 
 ## Hotfixes
 
-Only top-level `@RDMA` functions that are not `suspend`, not widgets and have no
-function-typed parameters or results can be hotfixed; other changes need an app update.
+Top-level `@RDMA` functions, including suspend, can be replaced when they are not widgets
+and have no function-typed parameters or results. Eligible classes use whole-class
+replacement, including suspend methods. Both require the corresponding bridge in the
+target native host; unsupported shapes need an app update.
 New widgets cannot be delivered as polyfills yet, so a plugin using a widget added after an
 app version needs `rdmaMinHost` at least that version.
 See [hotfix_and_releases.md](hotfix_and_releases.md#what-a-hotfix-can-change).

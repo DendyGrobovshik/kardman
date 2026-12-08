@@ -57,6 +57,9 @@ object RdmaSignatureClassifier {
                     oldResult != null && oldResult != result -> errors += "${decl.fqn}: return type changed from '$oldResult' to '$result' (incompatible change)"
                 }
             }
+            if (oldSig != null && (decl.fqn in oldSignatures.suspendFunctions) != decl.suspend) {
+                errors += "${decl.fqn}: suspend modifier changed (incompatible call ABI)"
+            }
             if (oldSig != null) errors += classifyCallable(decl.fqn, oldSig, newSig.map(RdmaParameterSignature::toSignatureEntry))
         }
         return Report(errors)

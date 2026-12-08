@@ -22,10 +22,15 @@ import com.example.kernel.internal.registerComponent
 import com.example.kernel.user.itest.itestFireAndForget
 import com.example.kernel.user.itest.itestThrow
 
-// H2: the throwing fire-and-forget lambda is delivered to the host's global
-// handler (design §6).
+// Unit callbacks preserve the same call/exception semantics as value callbacks.
 fun runExceptionScenarios() {
-    itestFireAndForget { throw IllegalStateException("H2-BOOM") }
+    try {
+        itestFireAndForget { throw IllegalStateException("H2-BOOM") }
+        error("callback did not throw")
+    } catch (e: Throwable) {
+        check(e.message?.contains("H2-BOOM") == true)
+        println("CALLBACK_CAUGHT:" + e.message)
+    }
 }
 
 // Thrown only on the first composition so the host can observe the marker once and

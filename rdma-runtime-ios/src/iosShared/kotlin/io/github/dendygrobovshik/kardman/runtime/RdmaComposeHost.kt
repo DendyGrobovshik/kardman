@@ -34,6 +34,7 @@ import platform.darwin.dispatch_get_main_queue
 import io.github.dendygrobovshik.kardman.ios.cinterop.rdma_nativeInvokeCallback
 import io.github.dendygrobovshik.kardman.ios.cinterop.rdma_nativeInvokeContinuation
 import io.github.dendygrobovshik.kardman.ios.cinterop.rdma_nativeInvokeContinuationError
+import io.github.dendygrobovshik.kardman.ios.cinterop.rdma_nativeIsContinuationActive
 import io.github.dendygrobovshik.kardman.ios.cinterop.rdma_nativeInvokeDispose
 import io.github.dendygrobovshik.kardman.ios.cinterop.rdma_nativeInvokeEffectBody
 import io.github.dendygrobovshik.kardman.ios.cinterop.rdma_nativeInvokeFreeBlock
@@ -129,14 +130,16 @@ object RdmaComposeHost {
     }
 
     fun nativeInvokeCallback(blockId: Long, args: Array<Any?>) {
-        // The C++ side disposes the args handle after the async post.
+        // The C++ side consumes the args handle during the synchronous call.
         rdma_nativeInvokeCallback(blockId, StableRef.create(args).asCPointer())
+        throwIfNativeError()
     }
 
     fun nativeInvokeLambda(id: Long, args: Array<Any?>): Any? {
-        // The C++ side disposes the args handle after the async post.
+        // Legacy Unit-only entry; typed wrappers use rdmaCallBlock.
         rdma_nativeInvokeLambda(id, StableRef.create(args).asCPointer())
-        return null
+        throwIfNativeError()
+        return Unit
     }
 
     fun nativeInvokeEffectBody(blockId: Long): Long = rdma_nativeInvokeEffectBody(blockId)
@@ -154,8 +157,12 @@ object RdmaComposeHost {
         rdma_nativeInvokeContinuation(completionId, value?.let { StableRef.create(it).asCPointer() })
     }
 
+    // Called on Hermes by the generated async wrapper, after argument conversion.
+    internal fun nativeIsContinuationActive(completionId: Long): Boolean =
+        rdma_nativeIsContinuationActive(completionId) != 0
+
     fun nativeInvokeContinuationError(completionId: Long, throwable: Throwable) {
-        rdma_nativeInvokeContinuationError(completionId, serializeThrowable(throwable))
+        rdma_nativeInvokeContinuationError(completionId, serializeThrowable(throwable), if (throwable is kotlinx.coroutines.CancellationException) 1 else 0)
     }
 
     /**

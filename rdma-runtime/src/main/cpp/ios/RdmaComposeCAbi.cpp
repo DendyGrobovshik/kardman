@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "RdmaClassObjects.h"
+#include "RdmaAsyncCalls.h"
 #include "RdmaSignature.h"
 #include "RdmaComposeCAbi.h"
 #include "RdmaComposerProxy.h"
@@ -713,11 +714,13 @@ static jsi::Array mapToEntries(jsi::Runtime& rt, const jsi::Object& obj) {
     return jsi::Array(rt, 0);
 }
 
-void rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc) {
+bool rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc) {
     auto it = g_suspendContinuations.find(completionId);
     if (it != g_suspendContinuations.end()) {
         it->second.typeDesc = typeDesc;
+        return true;
     }
+    return false;
 }
 
 // Materializes a JS map (Kotlin/JS LinkedHashMap/HashMap) into a native Map handle
@@ -1238,11 +1241,44 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext ctx) {
         });
     rdma.setProperty(rt, "registerContinuation", std::move(registerContinuationFn));
 
+    rdma.setProperty(rt, "completeSuspend", jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "completeSuspend"), 4,
+        [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+            if ((count != 3 && count != 4) || !args[0].isNumber()) throw jsi::JSError(r, "Invalid suspend completion");
+            const int64_t id = static_cast<int64_t>(args[0].getNumber());
+            const bool cancelled = count == 4 && args[3].isBool() && args[3].getBool();
+            const bool failed = !args[2].isNull() && !args[2].isUndefined();
+            if (failed && !args[2].isObject()) throw jsi::JSError(r, "Expected a suspend exception object");
+            if (id < 0) {
+                if (auto completion = rdmaTakeNativeSuspend(id)) {
+                    if (failed) {
+                        auto error = fromJsErrorObject(r, args[2].asObject(r));
+                        completion(&r, jsi::Value::undefined(), &error, cancelled);
+                    } else completion(&r, args[1], nullptr, false);
+                }
+            } else {
+                auto entry = g_suspendContinuations.find(id);
+                if (entry != g_suspendContinuations.end()) {
+                    auto callback = failed ? entry->second.onError : entry->second.onResult;
+                    g_suspendContinuations.erase(entry);
+                    if (cancelled && failed) args[2].asObject(r).setProperty(r, "__rdmaCancellation", true);
+                    try { callback->call(r, failed ? args[2] : args[1]); }
+                    catch (const jsi::JSError& e) { rdmaUncaughtException(fromJSError(r, e), ""); }
+                }
+            }
+            return jsi::Value::undefined();
+        }));
+
+
     // The plugin cancelled the coroutine waiting for completion `id`: cancel the kernel call.
     auto cancelContinuationFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "cancelContinuation"), 1,
         [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
             if (count < 1 || !args[0].isNumber()) return jsi::Value::undefined();
+            const int64_t id = (int64_t)args[0].getNumber();
+            // Drop the JS captures immediately, even if the native body never starts.
+            if (!g_suspendContinuations.erase(id)) return jsi::Value::undefined();
+            rdmaCancelJsSuspend(r, id);
             using CancelFn = void (*)(int64_t);
             static auto cancel = (CancelFn)rdma_lookupFunction("rdma_cancelSuspend");
             if (cancel) cancel((int64_t)args[0].getNumber());
@@ -1331,13 +1367,14 @@ static void runSuspendResult(jsi::Runtime& rt, int64_t completionId, void* value
 // Resumes the plugin suspend continuation with an error. Runs on the Hermes
 // thread; the description mirrors Android's RdmaExceptionInfo so the plugin sees
 // the same `message`/`name` (originalExceptionType) shape on both platforms.
-static void runSuspendError(jsi::Runtime& rt, int64_t completionId, const RdmaExceptionInfo& info) {
+static void runSuspendError(jsi::Runtime& rt, int64_t completionId, const RdmaExceptionInfo& info, bool cancelled) {
     auto it = g_suspendContinuations.find(completionId);
     if (it == g_suspendContinuations.end()) return;
     auto onError = it->second.onError;
     g_suspendContinuations.erase(it);
     try {
         jsi::Object err = makeJsErrorObject(rt, info);
+        if (cancelled) err.setProperty(rt, "__rdmaCancellation", true);
         jsi::Value errValue(rt, err);
         const jsi::Value* callArgs = &errValue;
         onError->call(rt, callArgs, static_cast<size_t>(1));
@@ -1469,13 +1506,91 @@ void rdma_nativeInvokeComponent(int64_t blockId, void* argsHandle) {
     if (!err.empty()) storeCaughtError(err);
 }
 
+// Creates native exceptions recursively; all StableRefs remain on the Kotlin side.
+static void* suspendExceptionHandle(const facebook::rdma::RdmaExceptionInfo& error) {
+    using Create = void* (*)(const char*, const char*, const char*, void*);
+    static auto create = reinterpret_cast<Create>(rdma_lookupFunction("rdma_suspendException"));
+    void* cause = error.cause ? suspendExceptionHandle(*error.cause) : nullptr;
+    return create(error.originalExceptionType.c_str(), error.message.c_str(), error.stack.c_str(), cause);
+}
+
+int64_t rdma_nativeStartSuspend(int64_t blockId, void* argsHandle, const char* pdRaw, const char* rdRaw, void* callbackHandle) {
+    using namespace facebook::rdma;
+    struct Call {
+        void* args;
+        void* callback;
+        ~Call() { if (args) rdma_disposeStableRef(args); rdma_disposeStableRef(callback); }
+    };
+    auto call = std::make_shared<Call>(); call->args = argsHandle; call->callback = callbackHandle;
+    const std::string pd = pdRaw, rd = rdRaw;
+    auto id = rdmaRegisterNativeSuspend([call, rd](facebook::jsi::Runtime* rt, const facebook::jsi::Value& value, const RdmaExceptionInfo* error, bool cancelled) {
+        using Finish = void (*)(void*, void*, void*, int32_t);
+        static auto finish = reinterpret_cast<Finish>(rdma_lookupFunction("rdma_finishJsSuspend"));
+        void* result = nullptr;
+        void* failure = nullptr;
+        if (error) {
+            failure = suspendExceptionHandle(*error);
+            if (cancelled) {
+                using Cancellation = void* (*)(void*);
+                static auto cancellation = reinterpret_cast<Cancellation>(rdma_lookupFunction("rdma_suspendCancellation"));
+                failure = cancellation(failure);
+            }
+        }
+        else {
+            try { if (!rd.empty() && rd != "kotlin.Unit") result = jsiToHandle(*rt, value, rd); }
+            catch (const facebook::jsi::JSError& e) { failure = suspendExceptionHandle(fromJSError(*rt, e)); }
+        }
+        finish(call->callback, result, failure, rd.empty() || rd == "kotlin.Unit");
+        if (rt) checkKotlinError(*rt);
+    });
+    const std::weak_ptr<Call> pendingCall = call;
+    rdmaPostJs([id, blockId, pendingCall, pd] {
+        auto call = pendingCall.lock();
+        if (!call || !rdmaNativeSuspendActive(id)) return;
+        auto rt = getRdmaRuntime();
+        try {
+            if (!rt) {
+                RdmaExceptionInfo error; error.originalExceptionType = "IllegalStateException";
+                error.message = "Hermes is not running";
+                rdmaFailNativeSuspend(id, nullptr, error);
+                return;
+            }
+            auto fn = rdmaBlockGet(blockId);
+            if (!fn) throw facebook::jsi::JSError(*rt, "Suspend implementation is no longer registered");
+            auto descs = splitSlotDescs(pd);
+            auto n = rdma_arraySize(call->args);
+            std::vector<facebook::jsi::Value> argv;
+            argv.reserve(n + 1);
+            argv.emplace_back(static_cast<double>(id));
+            for (int32_t i = 0; i < n; ++i)
+                argv.push_back(rdmaWrapTypedHandleCAbi(*rt, rdma_arrayGet(call->args, i), descs.at(i)));
+            rdma_disposeStableRef(call->args); call->args = nullptr;
+            fn->call(*rt, static_cast<const facebook::jsi::Value*>(argv.data()), argv.size());
+        } catch (const facebook::jsi::JSError& e) { rdmaFailNativeSuspend(id, rt, fromJSError(*rt, e)); }
+    });
+    return id;
+}
+
+void rdma_nativeCancelSuspend(int64_t id) { facebook::rdma::rdmaCancelNativeSuspendCall(id); }
+
 void rdma_nativeInvokeCallback(int64_t blockId, void* argsHandle) {
     using namespace facebook::rdma;
-    rdmaPostJs([blockId, argsHandle] {
-        facebook::jsi::Runtime* rt = getRdmaRuntime();
-        if (rt) runCallbackOrLambda(*rt, blockId, argsHandle);
-        else if (argsHandle) rdma_disposeStableRef(argsHandle);
-    });
+    std::string pd;
+    for (const auto& d : rdmaBlockParamDescs(blockId)) {
+        if (!pd.empty()) pd += ",";
+        pd += d;
+    }
+    int32_t status = 0;
+    callJsForCAbi(argsHandle, &status, "callback #" + std::to_string(blockId),
+        [blockId, pd](facebook::jsi::Runtime& rt, void* args) -> void* {
+            auto fn = rdmaBlockGet(blockId);
+            if (!fn) {
+                if (args) rdma_disposeStableRef(args);
+                throw facebook::jsi::JSError(rt, "the plugin callback is no longer registered");
+            }
+            return callJsTypedCAbi(rt, fn, args, pd, "kotlin.Unit");
+        });
+    if (status == 1) g_tlsCaughtError = "Cannot invoke callback: Hermes is not running";
 }
 
 // A native caller of a hotfixed callable (rework §6.4, D5 = B): routed to the Hermes
@@ -1517,12 +1632,7 @@ void* rdma_nativeInvokeDerived(int64_t blockId, int32_t* status) {
 }
 
 void rdma_nativeInvokeLambda(int64_t blockId, void* argsHandle) {
-    using namespace facebook::rdma;
-    rdmaPostJs([blockId, argsHandle] {
-        facebook::jsi::Runtime* rt = getRdmaRuntime();
-        if (rt) runCallbackOrLambda(*rt, blockId, argsHandle);
-        else if (argsHandle) rdma_disposeStableRef(argsHandle);
-    });
+    rdma_nativeInvokeCallback(blockId, argsHandle);
 }
 
 int64_t rdma_nativeInvokeEffectBody(int64_t blockId) {
@@ -1589,6 +1699,10 @@ void rdma_nativeReleaseJsValue(int64_t valueId) {
     rdmaPostJs([valueId] { g_jsValues.erase(valueId); });
 }
 
+int32_t rdma_nativeIsContinuationActive(int64_t completionId) {
+    return facebook::rdma::g_suspendContinuations.count(completionId) ? 1 : 0;
+}
+
 void rdma_nativeInvokeContinuation(int64_t completionId, void* valueHandle) {
     using namespace facebook::rdma;
     rdmaPostJs([completionId, valueHandle] {
@@ -1633,7 +1747,7 @@ static facebook::rdma::RdmaExceptionInfo parseSerializedThrowable(const std::str
     return info;
 }
 
-void rdma_nativeInvokeContinuationError(int64_t completionId, const char* serialized) {
+void rdma_nativeInvokeContinuationError(int64_t completionId, const char* serialized, int32_t cancelled) {
     using namespace facebook::rdma;
     std::string s = serialized ? serialized : "";
     RdmaExceptionInfo info;
@@ -1641,10 +1755,10 @@ void rdma_nativeInvokeContinuationError(int64_t completionId, const char* serial
         size_t pos = 0;
         info = parseSerializedThrowable(s, pos);
     }
-    rdmaPostJs([completionId, info] {
+    rdmaPostJs([completionId, info, cancelled] {
         facebook::jsi::Runtime* rt = getRdmaRuntime();
         if (rt) {
-            runSuspendError(*rt, completionId, info);
+            runSuspendError(*rt, completionId, info, cancelled != 0);
         }
     });
 }

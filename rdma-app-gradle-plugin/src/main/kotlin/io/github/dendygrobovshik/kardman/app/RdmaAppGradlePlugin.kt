@@ -749,6 +749,12 @@ Java_${mp}_RdmaSlotsNativeKt_rdmaClassTouch(JNIEnv*, jclass, jobject) {
     // Passing the holder through JNI keeps it reachable until after the call.
 }
 
+extern "C" JNIEXPORT jobject JNICALL
+Java_${mp}_RdmaSlotsNativeKt_rdmaSuspendAwaitExternal(JNIEnv* env, jclass, jlong id, jobjectArray args,
+                                                   jstring pd, jstring rd, jobject continuation) {
+    return facebook::rdma::rdmaSuspendAwaitJni(env, id, args, pd, rd, continuation);
+}
+
 // Hotfix dispatch slots of this kernel module (docs/design/runtime_rework.md §6).
 extern "C" JNIEXPORT void JNICALL
 Java_${mp}_RdmaSlotsNativeKt_rdmaSlotRegister(JNIEnv* env, jclass, jobject cell, jstring fqn) {

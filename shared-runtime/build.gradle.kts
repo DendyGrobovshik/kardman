@@ -17,6 +17,21 @@ plugins {
     alias(libs.plugins.kotlinMultiplatform)
 }
 
+// Release bundles must link against the exact dependency KLIBs exported by this runtime.
+tasks.register("exportPolyfillLibraries") {
+    val libraries = kotlin.targets.getByName("js").compilations.getByName("main").compileDependencyFiles
+    val destination = layout.buildDirectory.file("rdma/polyfill-libraries.json")
+    inputs.files(libraries)
+    outputs.file(destination)
+    doLast {
+        val file = destination.get().asFile
+        file.parentFile.mkdirs()
+        file.writeText(libraries.files.filter { it.extension == "klib" }.joinToString(",", "[", "]") {
+            "\"" + it.absolutePath.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        })
+    }
+}
+
 kotlin {
     js {
         browser()

@@ -124,6 +124,19 @@ internal fun rdmaSlotInvoke(cell: RdmaSlotCell, args: Array<Any?>): Any? =
 
 internal fun rdmaSlotHandled(result: Any?): Boolean = result !== RdmaSlotFallthrough
 
+internal suspend fun <T> rdmaSlotInvokeSuspend(cell: RdmaSlotCell, args: Array<Any?>): T =
+    rdmaSuspendAwait(cell.blockId, args, cell.paramDescs, cell.resultDesc) as T
+
+internal expect suspend fun rdmaSuspendAwait(id: Long, args: Array<Any?>, pd: String, rd: String): Any?
+
+internal suspend fun <T> rdmaClassCallSuspend(
+    id: Long, holder: Any, member: String, args: Array<Any?>, paramDescs: String, resultDesc: String,
+): T = try {
+    rdmaSuspendAwait(id, Array<Any?>(args.size + 1) { if (it == 0) member else args[it - 1] },
+        if (paramDescs.isEmpty()) "kotlin.String" else "kotlin.String," + paramDescs, resultDesc) as T
+} finally { rdmaClassTouch(holder) }
+
+
 /** Native representation of a class whose state can be owned by Hermes. */
 interface RdmaNativeShell {
     fun rdmaClassBlockId(): Long
@@ -186,6 +199,14 @@ internal actual fun rdmaSetClassShellOverride(id: Long) { rdmaShellOverride.set(
 internal actual external fun rdmaClassAdopt(id: Long): Any
 internal actual external fun rdmaClassTouch(holder: Any)
 
+internal actual suspend fun rdmaSuspendAwait(id: Long, args: Array<Any?>, pd: String, rd: String): Any? =
+    kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn { continuation ->
+        rdmaSuspendAwaitExternal(id, args, pd, rd, continuation)
+    }
+internal external fun rdmaSuspendAwaitExternal(
+    id: Long, args: Array<Any?>, pd: String, rd: String, continuation: kotlin.coroutines.Continuation<Any?>,
+): Any?
+
 internal actual external fun rdmaSlotRegister(cell: RdmaSlotCell, fqn: String)
 
 internal actual external fun rdmaSlotInvokeNative(
@@ -215,6 +236,9 @@ internal actual fun rdmaClassTouch(holder: Any) {
     (holder as io.github.dendygrobovshik.kardman.runtime.RdmaBlockRef).touch()
 }
 
+
+internal actual suspend fun rdmaSuspendAwait(id: Long, args: Array<Any?>, pd: String, rd: String): Any? =
+    io.github.dendygrobovshik.kardman.runtime.RdmaSuspend.awaitJs(id, args, pd, rd)
 
 internal actual fun rdmaSlotRegister(cell: RdmaSlotCell, fqn: String) {
     RdmaSlots.register(fqn) { blockId -> cell.blockId = blockId }

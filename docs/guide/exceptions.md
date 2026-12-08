@@ -43,11 +43,15 @@ catch `RdmaException` (in the kernel) or `Throwable` (in the plugin) and look at
 name.
 
 `suspend` calls work the same: a kernel exception resumes the plugin's coroutine with it.
+Cancellation has a separate control flag: a remote cancellation becomes a local
+`CancellationException`, retaining the remote failure as its cause. Forwarding cancellation
+does not wait for the remote `finally` to finish.
 
 ## Fire-and-forget: the global handler
 
-Callbacks, lambdas, timers and continuations have no caller waiting for them, so their
-exceptions go to **one global handler** that the app installs. It receives the id of the
+Ordinary callbacks and lambdas, including `() -> Unit`, propagate exceptions to their
+caller. Explicitly posted work, timers and continuation delivery have no caller waiting
+for them, so uncaught exceptions go to **one global handler** that the app installs. It receives the id of the
 plugin that failed and the `RdmaException`:
 
 ```kotlin

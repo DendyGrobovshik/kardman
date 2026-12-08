@@ -269,10 +269,16 @@ fun <$tps> $fn(name: kotlin.String, rdmaParamDescs: kotlin.String, content: @and
         return """suspendCancellableCoroutine { rdmaCont ->
 $indent    val rdmaId = RdmaHostAbi.registerContinuation(
 $indent        { rdmaValue: dynamic -> rdmaCont.resume($resumeValue) },
-$indent        { rdmaError: dynamic -> rdmaCont.resumeWithException(rdmaError.unsafeCast<kotlin.Throwable>()) },
+$indent        { rdmaError: dynamic -> rdmaCont.resumeWithException(${io.github.dendygrobovshik.kardman.types.RdmaSuspendAbi.failure("rdmaError")}) },
 $indent    )
 $indent    rdmaCont.invokeOnCancellation { RdmaHostAbi.asDynamic().cancelContinuation?.call(null, rdmaId) }
-$indent    $call
+$indent    if (rdmaCont.isActive) {
+$indent        try { $call }
+$indent        catch (rdmaError: kotlin.Throwable) {
+$indent            RdmaHostAbi.asDynamic().cancelContinuation?.call(null, rdmaId)
+$indent            throw rdmaError
+$indent        }
+$indent    }
 $indent}"""
     }
 

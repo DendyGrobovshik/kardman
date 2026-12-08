@@ -1010,7 +1010,7 @@ $nsClose} // namespace rdma
         sb.append("""static jsi::Value js_${names.symbol("async", fn.qualifiedName)}(jsi::Runtime& r, const jsi::Value* argv, size_t count) {
     const RdmaHostArgs args(r, argv, count, ${fn.parameters.indexOfLast { !it.hasDefault } + 2});
     int64_t completionId = (int64_t)args[0].getNumber();
-    rdmaRegisterSuspendResultType(completionId, "${typeName(fn.returnType)}");
+    if (!rdmaRegisterSuspendResultType(completionId, "${typeName(fn.returnType)}")) return jsi::Value::undefined();
 """)
         if (hasDefaults) sb.append("    int32_t mask = 0;\n")
         val argNames = mutableListOf<String>()
@@ -1033,7 +1033,7 @@ $nsClose} // namespace rdma
         sb.append("""static jsi::Value js_${names.symbol("asyncMethod", cls.qualifiedName, m.name)}(jsi::Runtime& r, const jsi::Value* argv, size_t count) {
     const RdmaHostArgs args(r, argv, count, ${m.parameters.indexOfLast { !it.hasDefault } + 3});
     int64_t completionId = (int64_t)args[0].getNumber();
-    rdmaRegisterSuspendResultType(completionId, "${methodTypeDesc(m)}");
+    if (!rdmaRegisterSuspendResultType(completionId, "${methodTypeDesc(m)}")) return jsi::Value::undefined();
     void* receiver = nullptr;
     if (!args[1].isNull() && args[1].isObject()) {
         auto recvState = std::static_pointer_cast<RdmaObjectNativeStateCAbi>(args[1].asObject(r).getNativeState(r));

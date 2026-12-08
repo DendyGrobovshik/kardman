@@ -67,8 +67,8 @@ import org.jetbrains.kotlin.name.Name
  * ```
  *
  * Not hotfixed, the cost is a static load, a volatile load and a predictable branch.
- * Not slotted (yet): `@Composable` widgets, `suspend` functions, and functions with a
- * function-typed parameter or result (kernel → JS lambda marshalling does not exist).
+ * Not slotted (yet): `@Composable` widgets and functions with a
+ * function-typed parameter or result (slot descriptors do not represent function values yet).
  */
 class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPackage: String) {
     private val pkg = FqName(kernelPackage)
@@ -90,13 +90,13 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
             for (fn in file.declarations.filterIsInstance<IrSimpleFunction>()) {
                 if (!fn.hasAnnotation(RDMA_ANNOTATION)) continue
                 val info = eligible[fn.fqNameWhenAvailable?.asString() ?: continue] ?: continue
-                inject(file, fn, info, cell, invoke, handled, index++)
+                inject(file, fn, info, cell, if (info.suspend) requireNotNull(topLevel("rdmaSlotInvokeSuspend")) else invoke, handled, index++)
             }
         }
     }
 
     private fun isSlottable(info: RdmaFunctionInfo): Boolean =
-        !info.composable && !info.suspend &&
+        !info.composable &&
             info.parameters.none { hasFunction(it.type) } && !hasFunction(info.returnType)
 
     private fun hasFunction(t: RdmaTypeRef): Boolean = when (val ty = t.type) {
@@ -162,22 +162,31 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
                     typeArguments[0] = anyN
                     arguments[0] = irVararg(anyN, params.map { irGet(it) })
                 }
-                val result = irTemporary(
-                    irCall(invokeFn).apply {
+                if (info.suspend) {
+                    +irReturn(irCall(invokeFn).apply {
+                        typeArguments[0] = function.returnType
+                        type = function.returnType
                         arguments[0] = readCell()
                         arguments[1] = args
-                    },
-                    nameHint = "rdmaSlotResult",
-                )
-                val handled = irCall(handledFn).apply {
-                    arguments[0] = irGet(result)
-                }
-                val ret = if (function.returnType == unitType) {
-                    irReturn(irUnit())
+                    })
                 } else {
-                    irReturn(irAs(irGet(result), function.returnType))
+                    val result = irTemporary(
+                        irCall(invokeFn).apply {
+                            arguments[0] = readCell()
+                            arguments[1] = args
+                        },
+                        nameHint = "rdmaSlotResult",
+                    )
+                    val handled = irCall(handledFn).apply {
+                        arguments[0] = irGet(result)
+                    }
+                    val ret = if (function.returnType == unitType) {
+                        irReturn(irUnit())
+                    } else {
+                        irReturn(irAs(irGet(result), function.returnType))
+                    }
+                    +irIfThen(unitType, handled, ret)
                 }
-                +irIfThen(unitType, handled, ret)
             },
         )
 

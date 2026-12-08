@@ -52,7 +52,6 @@ internal object RdmaClassPolyfills {
         if (api.constructors.size != 1) return "a concrete class with one primary constructor is required"
         val methods = api.methods + api.internalMethods
         val properties = api.properties + api.internalProperties
-        if (methods.any { it.isSuspend }) return "JS-backed suspend methods require a native continuation bridge"
         val parameters = api.constructors.single().parameters + methods.flatMap { it.parameters }
         if (parameters.any { it.hasDefault && it.defaultValue == null }) return "the source for a parameter default is unavailable"
         val wireTypes = parameters.map { it.type } + properties.map { it.type } +
@@ -94,6 +93,10 @@ internal object RdmaClassPolyfills {
             }
         }
         for (method in (api.methods + api.internalMethods).filterNot { it.name in anyMethods }) {
+            if (method.isSuspend) {
+                append(RdmaSuspendPolyfills.methodRegistration(api, method, name, obj, self))
+                continue
+            }
             val key = RdmaBridgeNames.function(method.name)
             val names = method.parameters.map { it.name }
             var prefix = "_rdmaArg"

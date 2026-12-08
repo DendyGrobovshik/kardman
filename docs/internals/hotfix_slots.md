@@ -65,15 +65,21 @@ module's package by the kernel Gradle plugin (`RdmaSlots.kt`; the native actuals
   the result are converted by the cell's descriptors; a JS exception is rethrown as
   `RdmaException`.
 
-Slotted today: top-level `@RDMA` functions that are not `@Composable`, not `suspend` and
+Slotted today: top-level `@RDMA` functions (including suspend) that are not `@Composable` and
 have no function-typed parameter or result.
+
+A suspend slot tail-calls an asynchronous runtime helper. The calling coroutine suspends,
+its thread is released, and its continuation resumes on its dispatcher after JS finishes.
+The package async entry points directly to the JS wrapper for plugin callers. Both paths
+run the same implementation. See [suspend.md](suspend.md#dynamic-implementations).
 
 ## Class replacement
 
 `RdmaClassTransformer` gives eligible native classes a `<FQN>#new` constructor slot,
 a retained dispatcher id and a native holder. Once the class polyfill is loaded, a native
 constructor creates a shell and skips the native initializers. Public/internal methods
-and property accessors forward to the JS instance. Private helpers and all instance state
+and property accessors forward to the JS instance; suspend methods use the asynchronous
+member path. Private helpers and all instance state
 remain in the replacement class in Hermes. A plugin-created JS instance acquires a shell
 when native code needs its declared Kotlin type; returning a shell unwraps its JS instance.
 No native reference is attached back onto the JS object.
@@ -87,18 +93,26 @@ See [the supported subset and compatibility rules](../design/compatibility.md#67
 ## Release gate
 
 So that no hotfix is partial, `RdmaSymbolIndexer` records a `hotfixBlocker` for every
-declaration that cannot be slotted yet (`suspend`, `@Composable`, function types,
+declaration that cannot be slotted yet (`@Composable`, function types,
 top-level properties). Class entries instead check whole-class bridge eligibility and
 availability in each target native H. A dynamic release whose polyfills **modify** such a symbol is rejected
 with the symbol and the reason (`RdmaReleaseCli.hotfixErrors`); the change needs a static
 release. **Added** symbols are not affected: older hosts have no native callers of them.
 The gate relaxes as coverage grows.
 
+Suspend implementations additionally require runtime completion support and, for existing
+functions, the native slot in every targeted H. Current compiler support cannot supply a
+trampoline missing from an older native binary.
+
 ## Not covered yet
 
-Slots for `suspend` functions (the reverse async path), for functions with function types
+Slots for functions with function types
 (kernel → JS lambda marshalling), for widgets (a JS composable inside a kernel-driven
 composition), and class shapes beyond the initial whole-class subset —
 [runtime_rework.md §6.5](../design/runtime_rework.md#65-dynamic-class-updates--agreed-semantics).
 Each needs its own design; see the backlog
 ([runtime_rework.md §11](../design/runtime_rework.md#11-backlog)).
+
+Native default dispatch is also outside this change: `$default` computes the old argument
+expression before entering the function, so its evaluation and side effects are already
+complete when JS receives the argument. Updating this behaviour needs a separate design.

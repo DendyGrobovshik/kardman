@@ -62,7 +62,7 @@ object RdmaPolyfillMaterializer {
                 else -> null
             }
             val range = requireNotNull(decl.sourceRange) { "Missing source for polyfill declaration ${decl.fqn}" }
-            sources += readSource(range, decl.fqn, export) { injectDefaultPrologue(it, decl) }
+            sources += readSource(range, decl.fqn, export) { injectDefaultPrologue(restoreSuspend(it, decl), decl) }
         }
         for ((target, polyfill) in manual) sources += readManual(polyfill, Export(target, slot = true))
         return render(sources, analysis.bridgeFunctions, analysis.moduleId)
@@ -77,7 +77,7 @@ object RdmaPolyfillMaterializer {
         val header = extractHeader(saved.text).ifBlank { packageLine(packageOf(declaration.fqn)) }
         val body = saved.text.lines().filterNot(::isHeaderLine).joinToString("\n")
         val shape = if (saved.export != null && declaration.kind == RdmaSymbolKind.CLASS) declaration.classPolyfill else null
-        Source(saved.file, header, injectDefaultPrologue(stripAnnotations(body), declaration), declaration.fqn,
+        Source(saved.file, header, injectDefaultPrologue(restoreSuspend(stripAnnotations(body), declaration), declaration), declaration.fqn,
             saved.export?.let { Export(it, shape) })
     }, snapshot.bridgeFunctions + current.bridgeFunctions)
 
@@ -105,7 +105,8 @@ object RdmaPolyfillMaterializer {
             // contain only a declaration; its package is still known from the changelog.
             val header = extractHeader(snippet).ifBlank { packageLine(packageOf(target)) }
             val body = snippet.lines().filterNot(::isHeaderLine).joinToString("\n")
-            sources += Source(target, header, stripAnnotations(body), target, export)
+            val declaration = snapshot.analysis?.declarations?.find { it.fqn == target }
+            sources += Source(target, header, if (declaration == null) stripAnnotations(body) else injectDefaultPrologue(restoreSuspend(stripAnnotations(body), declaration), declaration), target, export)
         }
         return render(sources, snapshot.bridgeFunctions + analysis.bridgeFunctions)
     }
@@ -118,7 +119,7 @@ object RdmaPolyfillMaterializer {
 
     private fun readManual(polyfill: RdmaPolyfill, export: Export): Source {
         val range = requireNotNull(polyfill.sourceRange) { "Missing source for manual polyfill ${polyfill.fqn}" }
-        return readSource(range, polyfill.fqn, export) { it }
+        return readSource(range, polyfill.fqn, export) { body -> polyfill.implementation?.let { restoreSuspend(body, it) } ?: body }
     }
 
     private fun readSource(range: RdmaSourceRange, fqn: String, export: Export?, prepare: (String) -> String): Source {
@@ -133,6 +134,9 @@ object RdmaPolyfillMaterializer {
         val installers = mutableListOf<String>()
         val occupied = (sources.map { it.fqn } + functions.map { it.fqn }).toMutableSet()
         val callableNames = functions.map { it.fqn }.toSet()
+        val callableByName = functions.associateBy { it.fqn }
+        val hasSuspend = functions.any { it.suspend } || sources.any { source -> source.export?.classShape?.api?.let { api -> (api.methods + api.internalMethods).any { it.isSuspend } } == true }
+        if (hasSuspend) files += RdmaSuspendPolyfills.runtime()
         val references = mutableMapOf<String, String>()
         val wrapped = mutableSetOf<String>()
         for ((i, group) in sources.groupBy { it.file }.values.withIndex()) {
@@ -179,6 +183,11 @@ object RdmaPolyfillMaterializer {
                             continue
                         }
                         val ref = references.getValue(source.fqn)
+                        val callable = callableByName[export.target]
+                        if (callable?.suspend == true) {
+                            append(RdmaSuspendPolyfills.registration(export.target, ref, callable.parameters.size, export.slot))
+                            continue
+                        }
                         val member = "global.$obj[\"${RdmaBridgeNames.function(name)}\"]"
                         appendLine("    $member = $ref")
                         if (export.slot) {
@@ -208,8 +217,19 @@ object RdmaPolyfillMaterializer {
                         "`${it.name}`: dynamic" + if (it.hasDefault) " = js(\"undefined\")" else ""
                     }
                     val args = fn.parameters.joinToString(", ") { "`${it.name}`" }
-                    appendLine("internal inline fun `$name`($params): ${fn.resultType} =")
-                    appendLine("    js(\"$obj\")[\"${RdmaBridgeNames.function(name)}\"]($args)")
+                    if (fn.suspend) {
+                        appendLine("internal suspend inline fun `$name`($params): ${fn.resultType} =")
+                        appendLine("    kotlinx.coroutines.suspendCancellableCoroutine { continuation ->")
+                        appendLine("        val host = js(\"RDMA\")")
+                        appendLine("        val id = host.registerContinuation({ value: dynamic -> continuation.resumeWith(Result.success(value)) }, { error: dynamic -> continuation.resumeWith(Result.failure(${io.github.dendygrobovshik.kardman.types.RdmaSuspendAbi.failure("error")})) })")
+                        appendLine("        continuation.invokeOnCancellation { host.cancelContinuation(id) }")
+                        appendLine("        if (continuation.isActive) try { js(\"$obj\")[\"${RdmaBridgeNames.async(name)}\"](id${if (args.isEmpty()) "" else ", $args"}) }")
+                        appendLine("        catch (error: Throwable) { host.cancelContinuation(id); throw error }")
+                        appendLine("    }")
+                    } else {
+                        appendLine("internal inline fun `$name`($params): ${fn.resultType} =")
+                        appendLine("    js(\"$obj\")[\"${RdmaBridgeNames.function(name)}\"]($args)")
+                    }
                 }
             }
             files += PolyfillSourceFile("PolyfillStubs$index.kt", content)
@@ -224,8 +244,9 @@ object RdmaPolyfillMaterializer {
                     val keys = when {
                         export.classShape?.enumApi != null -> listOf(RdmaBridgeNames.enumOrdinal(name), RdmaBridgeNames.enumValueOf(name))
                         export.classShape != null -> listOf(RdmaBridgeNames.factory(name)) +
-                            export.classShape.api?.statics.orEmpty().map { RdmaBridgeNames.staticMember(name, it.name) }
-                        else -> listOf(RdmaBridgeNames.function(name))
+                            export.classShape.api?.statics.orEmpty().map { RdmaBridgeNames.staticMember(name, it.name) } +
+                            export.classShape.api?.let { api -> (api.methods + api.internalMethods).filter { it.isSuspend }.map { RdmaBridgeNames.asyncMethod(name, it.name) } }.orEmpty()
+                        else -> listOf(if (callableByName[export.target]?.suspend == true) RdmaBridgeNames.async(name) else RdmaBridgeNames.function(name))
                     }
                     keys.map { key ->
                         val slot = if (export.classShape?.api?.nativeReplacement == true &&
@@ -305,11 +326,16 @@ object RdmaPolyfillMaterializer {
 
     private fun extractHeader(text: String): String = text.lines()
         .filter(::isHeaderLine)
-        .filterNot { it.trimEnd().endsWith(".RDMA") || it.trimEnd().endsWith(".Polyfill") }
+        .filterNot { it.trimEnd().endsWith(".RDMA") || it.trimEnd().endsWith(".Polyfill") || it.trimEnd().endsWith(".RuntimeLocal") }
         .joinToString("\n")
 
+    // FIR source ranges may begin at `fun`, omitting its suspend modifier.
+    private fun restoreSuspend(text: String, declaration: RdmaDeclaration): String =
+        if (declaration.suspend && !Regex("\\bsuspend\\s+fun\\b").containsMatchIn(text))
+            text.replaceFirst(Regex("\\bfun\\b"), "suspend fun") else text
+
     private fun stripAnnotations(text: String): String =
-        text.replace(Regex("@RDMA\\b\\s*"), "").replace(Regex("@Polyfill\\s*\\([^)]*\\)\\s*"), "")
+        text.replace(Regex("@RDMA\\b\\s*"), "").replace(Regex("@RuntimeLocal\\b\\s*"), "").replace(Regex("@Polyfill\\s*\\([^)]*\\)\\s*"), "")
 
     /**
      * Injects a default-parameter prologue into a polyfilled top-level function. The plugin calls
@@ -344,7 +370,7 @@ object RdmaPolyfillMaterializer {
         if (open < 0) return source
         val close = matchingParen(source, open) ?: return source
 
-        val renamed = renameParamsAt(source, open, close, sig) ?: return source
+        val renamed = renameParamsAt(source, open, close, sig, decl.suspend) ?: return source
         val close2 = matchingParen(renamed, open) ?: return source
         val after = renamed.substring(close2 + 1)
         val eqRel = after.indexOf('=')
@@ -354,7 +380,8 @@ object RdmaPolyfillMaterializer {
             val name = sig[i].name
             val d = sig[i].defaultValue
             if (sig[i].hasDefault && d != null) {
-                "    val $name = if (js(\"arguments[$i] === undefined\")) (${d}) else _p$i\n"
+                if (decl.suspend) "    val $name = if (jsTypeOf(_p$i.asDynamic()) == \"undefined\") (${d}) else _p$i\n"
+                else "    val $name = if (js(\"arguments[$i] === undefined\")) (${d}) else _p$i\n"
             } else {
                 "    val $name = _p$i\n"
             }
@@ -376,10 +403,16 @@ object RdmaPolyfillMaterializer {
     }
 
     /** Renames each parameter in the `(…)` list `[open, close)` to `_p0.._pN`, or null on mismatch. */
-    private fun renameParamsAt(source: String, open: Int, close: Int, sig: List<io.github.dendygrobovshik.kardman.types.RdmaParameterSignature>): String? {
+    private fun renameParamsAt(source: String, open: Int, close: Int, sig: List<io.github.dendygrobovshik.kardman.types.RdmaParameterSignature>, suspend: Boolean): String? {
         val params = RdmaDefaultSupport.splitParams(source.substring(open + 1, close))
         if (params.size != sig.size) return null
-        val renamed = params.mapIndexed { i, p -> renameParam(p, "_p$i") }.joinToString(", ")
+        val renamed = params.mapIndexed { i, p ->
+            val renamed = renameParam(p, "_p$i")
+            if (suspend && sig[i].hasDefault) {
+                val equals = RdmaDefaultSupport.topLevelIndex(renamed, '=')
+                if (equals < 0) renamed else renamed.substring(0, equals) + "= js(\"undefined\")"
+            } else renamed
+        }.joinToString(", ")
         return source.substring(0, open + 1) + renamed + source.substring(close)
     }
 

@@ -16,6 +16,7 @@
 #include "RdmaClassObjects.h"
 #include "RdmaBlocks.h"
 #include <unordered_map>
+#include <vector>
 namespace facebook::rdma {
 namespace {
 std::unordered_map<std::string, ClassShellFactory> factories;
@@ -28,12 +29,18 @@ int64_t retainInstance(jsi::Runtime& rt, jsi::Object object) {
     auto dispatch = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "classMember"), 1,
         [instance](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) {
-            if (!count || !args[0].isString()) throw jsi::JSError(r, "Missing class member name");
-            const auto member = args[0].getString(r).utf8(r);
+            const bool async = count > 1 && args[0].isNumber() && args[0].getNumber() < 0;
+            const size_t memberIndex = async ? 1 : 0;
+            if (count <= memberIndex || !args[memberIndex].isString()) throw jsi::JSError(r, "Missing class member name");
+            const auto member = args[memberIndex].getString(r).utf8(r);
             auto function = instance->getProperty(r, member.c_str());
             if (!function.isObject() || !function.asObject(r).isFunction(r))
                 throw jsi::JSError(r, "Missing replacement class member " + member);
-            return function.asObject(r).asFunction(r).callWithThis(r, *instance, args + 1, count - 1);
+            if (!async) return function.asObject(r).asFunction(r).callWithThis(r, *instance, args + 1, count - 1);
+            std::vector<jsi::Value> argv;
+            argv.emplace_back(args[0].getNumber());
+            for (size_t i = 2; i < count; ++i) argv.emplace_back(r, args[i]);
+            return function.asObject(r).asFunction(r).callWithThis(r, *instance, static_cast<const jsi::Value*>(argv.data()), argv.size());
         });
     dispatch.setProperty(rt, instanceProperty, jsi::Value(rt, *instance));
     return rdmaBlockRegisterRetained(std::make_shared<jsi::Function>(std::move(dispatch)));

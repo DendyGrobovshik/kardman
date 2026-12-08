@@ -46,10 +46,10 @@ is an `Error` whose `name`/`message` mirror the original, `stack` is the native 
 | Channel | Delivery |
 |---|---|
 | plugin → kernel call (function, method, property, widget, state) | the kernel exception is rethrown in JS |
-| kernel → plugin synchronous call (content, scope block, effect body, dispose, slot, vtable) | the JS exception is rethrown as `RdmaException` to the native caller |
+| kernel → plugin synchronous call (ordinary callback/lambda including Unit, content, scope block, effect body, dispose, slot, vtable) | the JS exception is rethrown as `RdmaException` to the native caller |
 | background call through `rdmaCallJsBlocking` | the same; a timeout is an `RdmaException` too |
 | `suspend` completion | `completeError` → the plugin's continuation resumes with the exception |
-| callback, lambda, continuation body, timer | no caller: the global uncaught handler |
+| explicitly posted work, continuation body, timer | no waiting caller: the global uncaught handler |
 | bundle eval | stored, thrown once from `nativeIsReady()` as `BundleLoadException` |
 
 ## Global handler

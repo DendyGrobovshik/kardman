@@ -128,7 +128,8 @@ bool rdmaOnUiThread();
 void rdmaSetSpinWaitMicros(int micros);
 
 // Non-blocking post of a low-priority (async) task to the JS thread. Used for
-// callbacks and service-lambda invocations that must not stall composition.
+// explicitly posted events, coroutine completion and block releases. Ordinary
+// callbacks/lambdas use rdmaCallJsBlocking, including those returning Unit.
 void rdmaPostJs(JsTask task);
 
 // Non-blocking post of a high-priority (compose/init) task to the JS thread.

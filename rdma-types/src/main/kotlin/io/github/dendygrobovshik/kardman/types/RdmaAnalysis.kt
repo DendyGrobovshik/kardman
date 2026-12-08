@@ -81,6 +81,7 @@ data class RdmaDeclaration(
      * null when it can. Classes and properties are never hotfixable yet, whatever this says.
      */
     val hotfixBlocker: String? = null,
+    val suspend: Boolean = false,
     /** External declarations this one calls that do not exist in the plugin runtime (§5.2). */
     val nativeRefs: List<String> = emptyList(),
     /** A property's value type FQN (`enum:<fqn>` for an enum); decides the runtime-local exemption (§6.6). */
@@ -176,6 +177,7 @@ data class RdmaPolyfillCallable(
     val fqn: String,
     val parameters: List<RdmaParameterSignature> = emptyList(),
     val resultType: String = "dynamic",
+    val suspend: Boolean = false,
 )
 
 /** The committed baseline in `versions/<moduleId>/rdma_hashes.json`. */
@@ -191,4 +193,5 @@ data class RdmaSignaturesFile(
     val moduleId: String,
     val signatures: Map<String, List<RdmaSignatureEntry>> = emptyMap(),
     val returnTypes: Map<String, String> = emptyMap(),
+    val suspendFunctions: Set<String> = emptySet(),
 )

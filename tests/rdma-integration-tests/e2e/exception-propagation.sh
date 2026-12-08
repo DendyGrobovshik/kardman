@@ -80,11 +80,10 @@ step_2_sync_scenarios() {
     wait_logcat "RdmaRuntime" "S2_CAUGHT:"
 }
 
-# 3) H2 global handler: exceptions2 registers no per-plugin handler, so its throwing
-# lambda reaches the host's global handler.
-step_3_h2_handler() {
-    step "3: H2 global handler"
-    wait_logcat "RDMA_TEST" "H2_UNCAUGHT:itest:exceptions2:"
+# 3) An ordinary Unit callback throws back through native to its plugin caller.
+step_3_unit_callback() {
+    step "3: synchronous Unit callback exception"
+    wait_logcat "RdmaRuntime" "CALLBACK_CAUGHT:H2-BOOM"
 }
 
 # 4) S1a + double crossing: the exceptions2 plugin content throws once (host -> JS ->
@@ -126,7 +125,7 @@ main() {
     step_0_static_release
     step_1_build_and_launch_app
     step_2_sync_scenarios
-    step_3_h2_handler
+    step_3_unit_callback
     step_4_s1a_double_crossing
     step_5_a2_bundle_load
 

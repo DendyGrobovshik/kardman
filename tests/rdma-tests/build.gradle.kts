@@ -30,6 +30,10 @@ dependencies {
 }
 
 tasks.test {
+    dependsOn(":shared-runtime:exportPolyfillLibraries")
+    val polyfillLibraries = rootProject.layout.projectDirectory.file("shared-runtime/build/rdma/polyfill-libraries.json")
+    inputs.file(polyfillLibraries)
+    systemProperty("rdma.test.jsLibraries", polyfillLibraries.asFile.absolutePath)
     inputs.files(polyfillTestStdlib)
     systemProperty("rdma.test.jsStdlib", polyfillTestStdlib.singleFile.absolutePath)
 }

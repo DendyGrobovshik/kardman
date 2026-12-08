@@ -90,6 +90,7 @@ struct ComposeJniCache {
     // RdmaSuspend.cancel (static): the plugin cancelled a coroutine waiting for a kernel call.
     jclass suspendClass = nullptr;
     jmethodID suspendCancel = nullptr;
+    jmethodID suspendAwait = nullptr;
     // RdmaLambdaScopes (static): recompose scopes tracked by plugin composable lambdas.
     jclass lambdaScopesClass = nullptr;
     jmethodID lambdaScopesTrack = nullptr;
@@ -98,6 +99,10 @@ struct ComposeJniCache {
 
     jclass objectClass = nullptr;
     jmethodID objectCtor = nullptr;
+    jobject unitInstance = nullptr;
+    jclass cancellationClass = nullptr;
+    jmethodID cancellationCtor = nullptr;
+    jmethodID cancellationInitCause = nullptr;
 
     jclass jsValueHolderClass = nullptr;
     jclass jsIdentityKeyClass = nullptr;
@@ -174,7 +179,8 @@ jsi::Value wrapAny(jsi::Runtime& rt, HostContext ctx, jobject obj);
 // suspend function being invoked. Called by the generated `RDMA._<name>Async`
 // host function (from librdma_user.so) before it starts the kernel suspend body.
 // The descriptor is a leaf FQN, `list:<elem>`, or `map:<key>:<value>`.
-void rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc);
+// Returns false if cancellation already removed the JS continuation; do not launch.
+bool rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc);
 
 // Returns the current content registration version. Bumped by registerComponent on
 // the Hermes thread; read by the host on the UI thread to detect content changes.
@@ -338,6 +344,7 @@ Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeInvokeConti
 // registers itself by callable FQN; a native caller of a hotfixed callable invokes the
 // JS implementation (returns `fallthrough` when the calling thread cannot run JS).
 void rdmaSlotRegisterJni(JNIEnv* env, jobject cell, jstring fqn);
+jobject rdmaSuspendAwaitJni(JNIEnv* env, jlong blockId, jobjectArray args, jstring pd, jstring rd, jobject continuation);
 jobject rdmaSlotInvokeJni(JNIEnv* env, jlong blockId, jobjectArray args, jstring paramDescs,
                           jstring resultDesc, jobject fallthrough);
 // Native call of a plugin override of an `open` method (the vtable), from any thread.

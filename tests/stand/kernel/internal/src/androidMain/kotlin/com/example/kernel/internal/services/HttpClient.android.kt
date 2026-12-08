@@ -31,7 +31,7 @@ internal actual fun httpExecute(
 ) {
     httpExecutor.submit {
         var connection: HttpURLConnection? = null
-        try {
+        val response = try {
             connection = URL(url).openConnection() as HttpURLConnection
             connection.connectTimeout = 10_000
             connection.readTimeout = 10_000
@@ -52,11 +52,14 @@ internal actual fun httpExecute(
                 .filterKeys { it != null }
                 .flatMap { (k, values) -> values.map { HttpHeader(k!!, it) } }
 
-            onSuccess(HttpResponse(code, responseHeaders, responseBody))
+            HttpResponse(code, responseHeaders, responseBody)
         } catch (e: Exception) {
             onError(e.message ?: "unknown error")
+            return@submit
         } finally {
             connection?.disconnect()
         }
+        // Callback failures belong to the caller, not to the network error path.
+        onSuccess(response)
     }
 }

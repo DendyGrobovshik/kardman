@@ -40,6 +40,8 @@ fun main() {
     registerComponent("modifiers") { ModifiersDemo() }
     registerComponent("keys") { KeysDemo() }
     registerComponent("class-replacement") { ClassReplacementProbe() }
+    registerComponent("callback-semantics") { CallbackSemanticsProbe() }
+    registerComponent("suspend-replacement") { SuspendReplacementProbe() }
     runServicesDemo()
 }
 

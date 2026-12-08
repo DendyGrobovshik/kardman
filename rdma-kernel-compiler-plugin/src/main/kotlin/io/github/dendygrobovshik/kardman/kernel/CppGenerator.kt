@@ -1260,7 +1260,7 @@ static jsi::Value rdma_suspend_fn_${fn.jniId}(jsi::Runtime& r, JavaVM* jvm, cons
     JniLocalFrame localFrame_(env);
     if (!env) return jsi::Value::undefined();
     jlong completionId = (jlong)args[0].getNumber();
-    rdmaRegisterSuspendResultType(completionId, "$typeDesc");
+    if (!rdmaRegisterSuspendResultType(completionId, "$typeDesc")) return jsi::Value::undefined();
 """)
         if (hasDefaults) sb.append("    int mask = 0;\n")
         fn.parameters.forEachIndexed { i, p ->
@@ -1291,7 +1291,7 @@ static jsi::Value rdma_suspend_method_${cls.jniId}_${m.name}(jsi::Runtime& r, Ja
     JniLocalFrame localFrame_(env);
     if (!env) return jsi::Value::undefined();
     jlong completionId = (jlong)args[0].getNumber();
-    rdmaRegisterSuspendResultType(completionId, "$typeDesc");
+    if (!rdmaRegisterSuspendResultType(completionId, "$typeDesc")) return jsi::Value::undefined();
     auto recvObj = args[1].asObject(r);
     auto recvState = std::static_pointer_cast<RdmaObjectNativeState>(recvObj.getNativeState(r));
     jobject receiver = recvState->getObject();

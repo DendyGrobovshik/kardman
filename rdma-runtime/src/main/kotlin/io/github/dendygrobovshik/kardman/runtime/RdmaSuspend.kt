@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.runtime
 
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -31,34 +32,81 @@ import kotlinx.coroutines.launch
  * the suspend function and completes through [completeResult] / [completeError].
  */
 object RdmaSuspend {
+    @JvmStatic
+    suspend fun awaitJs(blockId: Long, args: Array<Any?>, pd: String, rd: String): Any? =
+        suspendCancellableCoroutine { continuation ->
+            if (continuation.isActive) {
+                val call = RdmaComposeHost.nativeStartSuspend(blockId, args, pd, rd) { value, error ->
+                    continuation.resumeWith(if (error == null) Result.success(value) else Result.failure(error))
+                }
+                continuation.invokeOnCancellation { RdmaComposeHost.nativeCancelSuspend(call) }
+            }
+        }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     fun launch(block: suspend CoroutineScope.() -> Unit) {
         scope.launch(block = block)
     }
 
-    // In-flight calls by completion id, so the plugin can cancel one (its coroutine was
-    // cancelled): the kernel call is cancelled too (docs/internals/suspend.md).
-    private val jobs = java.util.concurrent.ConcurrentHashMap<Long, Job>()
+    private val calls = RdmaSuspendCalls(
+        scope, RdmaComposeHost::nativeInvokeContinuation, RdmaComposeHost::nativeInvokeContinuationError,
+    )
 
     fun launch(completionId: Long, block: suspend CoroutineScope.() -> Unit) {
-        val job = scope.launch(start = CoroutineStart.LAZY, block = block)
-        jobs[completionId] = job
-        job.invokeOnCompletion { jobs.remove(completionId) }
-        job.start()
+        // Argument conversion/defaults may reenter JS and cancel before job registration.
+        // The generated wrapper is still on Hermes here; no user code runs before put().
+        if (RdmaComposeHost.nativeIsContinuationActive(completionId)) calls.launch(completionId, block)
     }
 
     /** Called by the runtime when the plugin cancels the coroutine waiting for [completionId]. */
     @JvmStatic
+    fun cancel(completionId: Long) = calls.cancel(completionId)
+
+    fun completeResult(completionId: Long, value: Any?) = calls.completeResult(completionId, value)
+
+    fun completeError(completionId: Long, throwable: Throwable) = calls.completeError(completionId, throwable)
+}
+
+/** Owns jobs until their result or terminal cancellation has been reported. */
+internal class RdmaSuspendCalls(
+    private val scope: CoroutineScope,
+    private val onResult: (Long, Any?) -> Unit,
+    private val onError: (Long, Throwable) -> Unit,
+) {
+    private val jobs = java.util.concurrent.ConcurrentHashMap<Long, Job>()
+
+    private fun put(id: Long, job: Job) { jobs[id] = job }
+    private fun remove(id: Long, expected: Job? = null): Boolean =
+        if (expected == null) jobs.remove(id) != null else jobs.remove(id, expected)
+
+    fun launch(completionId: Long, block: suspend CoroutineScope.() -> Unit) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            // Includes default-argument evaluation in generated Android wrappers.
+            try { block() }
+            catch (t: Throwable) { completeError(completionId, t) }
+        }
+        put(completionId, job)
+        job.invokeOnCompletion { cause ->
+            // A cancelled, queued coroutine may never enter its body or its catch.
+            if (remove(completionId, job) && cause != null) onError(completionId, cause)
+        }
+        job.start()
+    }
+
     fun cancel(completionId: Long) {
-        jobs.remove(completionId)?.cancel()
+        // Keep ownership until completion, including cancellation before dispatch.
+        jobs[completionId]?.cancel()
     }
 
     fun completeResult(completionId: Long, value: Any?) {
-        RdmaComposeHost.nativeInvokeContinuation(completionId, value)
+        remove(completionId)
+        onResult(completionId, value)
     }
 
     fun completeError(completionId: Long, throwable: Throwable) {
-        RdmaComposeHost.nativeInvokeContinuationError(completionId, throwable)
+        remove(completionId)
+        // iOS may fail while resolving defaults before a job is registered.
+        onError(completionId, throwable)
     }
 }

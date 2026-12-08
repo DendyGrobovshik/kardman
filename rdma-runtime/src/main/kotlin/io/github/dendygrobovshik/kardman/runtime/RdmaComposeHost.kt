@@ -92,8 +92,12 @@ object RdmaComposeHost {
     // Suspend completion. `nativeInvokeContinuation` marshals [value] by the type
     // descriptor registered for [completionId] (see RdmaSuspend); the error variant
     // serializes [throwable] and resumes the plugin continuation with the exception.
+    external fun nativeStartSuspend(id: Long, args: Array<Any?>, pd: String, rd: String, callback: (Any?, Throwable?) -> Unit): Long
+    external fun nativeCancelSuspend(id: Long)
     external fun nativeInvokeContinuation(completionId: Long, value: Any?)
     external fun nativeInvokeContinuationError(completionId: Long, throwable: Throwable)
+    // Generated async wrappers call this on Hermes immediately before registering a job.
+    external fun nativeIsContinuationActive(completionId: Long): Boolean
 
     // Block holders (docs/design/runtime_rework.md §4). Callable from any thread.
     external fun nativeRetainBlock(blockId: Long)

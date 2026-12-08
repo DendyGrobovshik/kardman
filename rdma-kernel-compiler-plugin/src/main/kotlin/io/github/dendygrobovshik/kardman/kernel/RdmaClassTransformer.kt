@@ -154,8 +154,9 @@ internal class RdmaClassTransformer(private val context: IrPluginContext, kernel
             val member = if (property != null) {
                 if (function == property.getter) io.github.dendygrobovshik.kardman.types.RdmaBridgeNames.getter(property.name.asString())
                 else io.github.dendygrobovshik.kardman.types.RdmaBridgeNames.setter(property.name.asString())
-            } else io.github.dendygrobovshik.kardman.types.RdmaBridgeNames.function(function.name.asString())
-            forward(function, functionBody, receiver, parameters, member, idField, holderField, invoke)
+            } else if (function.isSuspend) io.github.dendygrobovshik.kardman.types.RdmaBridgeNames.async(function.name.asString())
+            else io.github.dendygrobovshik.kardman.types.RdmaBridgeNames.function(function.name.asString())
+            forward(function, functionBody, receiver, parameters, member, idField, holderField, if (function.isSuspend) requireNotNull(helper("rdmaClassCallSuspend")) else invoke)
         }
         for (property in cls.properties) {
             if (property.visibility != DescriptorVisibilities.PUBLIC && property.visibility != DescriptorVisibilities.INTERNAL) continue
@@ -188,16 +189,24 @@ internal class RdmaClassTransformer(private val context: IrPluginContext, kernel
         val prologue = builder.irIfThen(context.irBuiltIns.unitType,
             builder.irNotEquals(builder.irGetField(builder.irGet(receiver), id), builder.irLong(0)),
             builder.irBlock {
-                val result = irTemporary(irCall(invoke).apply {
+                val call = irCall(invoke).apply {
+                    if (function.isSuspend) {
+                        typeArguments[0] = function.returnType
+                        type = function.returnType
+                    }
                     arguments[0] = irGetField(irGet(receiver), id)
                     arguments[1] = irAs(irGetField(irGet(receiver), holder), context.irBuiltIns.anyType)
                     arguments[2] = irString(member)
                     arguments[3] = array(builder, parameters)
                     arguments[4] = irString(parameters.joinToString(",") { descriptor(it.type) })
                     arguments[5] = irString(descriptor(function.returnType))
-                })
-                if (function.returnType == context.irBuiltIns.unitType) +irReturn(irUnit())
-                else +irReturn(irAs(irGet(result), function.returnType))
+                }
+                if (function.isSuspend) +irReturn(call)
+                else {
+                    val result = irTemporary(call)
+                    if (function.returnType == context.irBuiltIns.unitType) +irReturn(irUnit())
+                    else +irReturn(irAs(irGet(result), function.returnType))
+                }
             },
         )
         function.body = builder.irBlockBody {

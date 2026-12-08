@@ -147,7 +147,19 @@ object RdmaReleaseCli {
         // Changes are diffed against the changelog head: changes already recorded by earlier
         // releases are not recorded again.
         val head = RdmaChangelog.manifest(changelog, module, RdmaChangelog.latestVersion(changelog))
-        val changes = RdmaChangelog.changes(analysis, head)
+        val changes = RdmaChangelog.changes(analysis, head).toMutableList()
+        if (static) {
+            // Recompilation can add dispatch support without changing a declaration's source.
+            val old = RdmaChangelog.lastKnown(changelog, module, RdmaChangelog.latestVersion(changelog))
+            for (declaration in analysis.declarations.filter { it.fqn in head && changes.none { change -> change.fqn == it.fqn } }) {
+                val suspendSlot = declaration.isRdma && declaration.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION && declaration.suspend && declaration.hotfixBlocker == null
+                val classBridge = declaration.classPolyfill?.api?.nativeReplacement == true
+                if (old[declaration.fqn]?.nativeSuspendSlot != suspendSlot || old[declaration.fqn]?.nativeClassReplacement != classBridge) {
+                    changes += ChangelogChange(declaration.fqn, ChangelogChangeKind.MODIFY, declaration.hash,
+                        declaration.deprecated, declaration.isRdma, declaration.kind, classBridge, suspendSlot)
+                }
+            }
+        }
         val pending = when {
             changes.isNotEmpty() -> RdmaChangelog.append(
                 changelog, module, changes, bumpH = static,
@@ -177,16 +189,28 @@ object RdmaReleaseCli {
 
         // F: one per distinct native state of the module among the supported hosts.
         val hosts = RdmaChangelog.hosts(pending, oldestActiveKernel)
-        val byState = hosts.groupBy { RdmaChangelog.manifest(pending, module, it) }
+        data class NativeState(
+            val symbols: Map<String, String>, val suspendBridge: Boolean,
+            val suspendSlots: Set<String>, val classBridges: Set<String>,
+        )
+        val byState = hosts.groupBy { host ->
+            val symbols = RdmaChangelog.lastKnown(pending, module, host)
+            NativeState(RdmaChangelog.manifest(pending, module, host),
+                pending.entries.lastOrNull { it.type == ReleaseType.STATIC && it.version <= host }?.nativeSuspendBridge == true,
+                symbols.filterValues { it.nativeSuspendSlot }.keys,
+                symbols.filterValues { it.nativeClassReplacement }.keys)
+        }
         data class Group(val hosts: List<Int>, val dirty: RdmaDirtySet, val result: PolyfillResult, val problems: List<String>)
         val publishedForward = RdmaPolyfillIndex.read(versionsDir).f[module].orEmpty()
-        val groups = byState.mapNotNull { (native, groupHosts) ->
+        val groups = byState.mapNotNull { (state, groupHosts) ->
+            val native = state.symbols
             val dirty = RdmaHashDiff.diff(analysis.declarations, native)
             val result = RdmaSubgraph.compute(analysis, dirty)
             // A previous F may still be installed even when the latest source equals native.
             if (result.isEmpty && groupHosts.none { it.toString() in publishedForward }) return@mapNotNull null
             val groupProblems = hotfixErrors(analysis, dirty, result) +
                 nativeClassBridgeErrors(pending, analysis, dirty, result, groupHosts) +
+                nativeSuspendBridgeErrors(pending, analysis, dirty, result, groupHosts) +
                 nonEmulatableErrors(analysis, result) +
                 RdmaStateSplit.detect(analysis, dirty, result).map { it.message() }
             Group(groupHosts, dirty, result, groupProblems)
@@ -219,7 +243,9 @@ object RdmaReleaseCli {
         workDir.deleteRecursively()
         workDir.mkdirs()
         val fPlans = deliverable.map { g ->
-            val state = RdmaContentHasher.sha256(byState.entries.first { it.value == g.hosts }.key.toSortedMap().toString()).take(16)
+            val nativeState = byState.entries.first { it.value == g.hosts }.key
+            val state = RdmaContentHasher.sha256(listOf(nativeState.symbols.toSortedMap(), nativeState.suspendBridge,
+                nativeState.suspendSlots.sorted(), nativeState.classBridges.sorted()).joinToString("\u0000")).take(16)
             val dir = File(workDir, "F/$state").apply { mkdirs() }
             val files = if (g.result.isEmpty) RdmaPolyfillMaterializer.resetForward(module)
                 else RdmaPolyfillMaterializer.materialize(analysis, g.result)
@@ -549,6 +575,25 @@ object RdmaReleaseCli {
                 else -> decl.hotfixBlocker
             } ?: return@mapNotNull null
             "$fqn changed, but $reason: some call sites would keep running the old version"
+        }
+    }
+
+    private fun nativeSuspendBridgeErrors(
+        changelog: Changelog, analysis: RdmaAnalysis, dirty: RdmaDirtySet,
+        result: PolyfillResult, hosts: List<Int>,
+    ): List<String> {
+        val suspended = analysis.declarations.filter { declaration ->
+            declaration.fqn in result.entries && (declaration.suspend ||
+                declaration.classPolyfill?.api?.let { api -> (api.methods + api.internalMethods).any { it.isSuspend } } == true)
+        }
+        return suspended.mapNotNull { declaration ->
+            val missing = hosts.filter { host ->
+                val runtime = changelog.entries.lastOrNull { it.type == ReleaseType.STATIC && it.version <= host }?.nativeSuspendBridge == true
+                val symbol = declaration.fqn in dirty.added || !declaration.suspend ||
+                    RdmaChangelog.lastKnown(changelog, analysis.moduleId, host)[declaration.fqn]?.nativeSuspendSlot == true
+                !runtime || !symbol
+            }
+            if (missing.isEmpty()) null else "${declaration.fqn}: native suspend bridge is absent on hosts ${missing.joinToString()}"
         }
     }
 

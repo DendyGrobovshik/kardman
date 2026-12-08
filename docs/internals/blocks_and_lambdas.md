@@ -57,9 +57,10 @@ is equal across recompositions and Compose can skip.
 
 ## Release
 
-A release never touches the JS runtime: it enqueues the id on the same FIFO low-priority
-queue as callback invocations, so a call posted before the holder became unreachable runs
-first. Only the Hermes thread removes entries and destroys `jsi::Function`s. Ids are
+A release never touches the JS runtime: it enqueues the id on the FIFO low-priority
+queue. The holder stays reachable through a synchronous invocation; a background call
+already queued before release runs first. Only Hermes removes entries and destroys
+`jsi::Function`s. Ids are
 monotonic and never reused. Finalization: Android uses a `PhantomReference` queue drained
 by a daemon thread (`minSdk` 24 has no `Cleaner`); iOS uses `createCleaner`.
 
@@ -67,15 +68,17 @@ by a daemon thread (`minSdk` 24 has no `Cleaner`); iOS uses `createCleaner`.
 
 A block registers its parameter descriptors and, for a lambda with a result, its result
 descriptor. The kernel holds it as an `RdmaFunctionN` (Android: created by the bridge; iOS:
-generated glue), whose `invoke` depends on the result:
+generated glue). Every ordinary `invoke` is synchronous, including `() -> Unit` and widget
+event callbacks: `rdmaCallJsBlocking`, routed like a hotfix slot (inline on Hermes,
+rendezvous from UI, low queue with a 5 s timeout from other threads). A JS exception is
+rethrown to the native caller as `RdmaException`. A widened `() -> Any?` still receives the
+Kotlin `Unit` singleton from a Unit callback.
 
-- **no result (`Unit`)** — fire-and-forget: the call is posted to the low-priority queue and
-  returns; arguments are converted on the Hermes thread; a JS exception goes to the global
-  uncaught handler ([exceptions.md](exceptions.md));
-- **a result** — the caller waits: `rdmaCallJsBlocking`, routed like a hotfix slot (inline on
-  the Hermes thread, rendezvous from UI, low queue with a 5 s timeout from other threads); the
-  result is converted by the result descriptor and a JS exception is rethrown as
-  `RdmaException`.
+Asynchronous event production must be scheduled explicitly by its producer; a Unit return
+type never implies fire-and-forget. Timers, coroutine completion and block release keep
+their low-priority scheduling. Waiting for an ordinary callback does not pump unrelated
+low-priority work during a composition. As with other synchronous cross-runtime calls,
+callers must avoid holding locks that the called code needs.
 
 ## Kernel lambdas in JS
 

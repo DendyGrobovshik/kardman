@@ -136,11 +136,15 @@ polyfills and for kernel code that calls it. Where that cannot be guaranteed yet
 release refuses the hotfix instead of shipping a partial one. Today a changed symbol can
 be hotfixed when it is a top-level `@RDMA` function that is
 
-- not `suspend`,
 - not `@Composable` (not a widget),
 - without parameters or a result of a function type.
 
-A dynamic release that changes anything else (a class, a widget, a `suspend` function, …)
+Both ordinary and suspend functions are supported. A native caller of a replaced suspend
+function releases its thread while waiting for JS and resumes on its dispatcher. The
+target host must contain the suspend slot and completion bridge; release validation checks
+the historical native capabilities.
+
+A dynamic release that changes a widget or an unsupported callable/class shape
 is rejected with the symbol and the reason; ship it with an app update. *Adding* new
 symbols is possible when they compile to JS: older apps get them as polyfills. A symbol
 that calls a platform SDK or a JVM/Native-only library cannot run as a polyfill — write a
@@ -151,9 +155,13 @@ For a newly added concrete class, F can install its factory, property accessors,
 companion getters on an older host. The class must have a single primary constructor. Its
 public arguments, properties and results can use `String`, `Boolean`, `Int`, `Float`, `Double`
 or `Unit`, including nullable forms. Defaults need their source expressions. Enums cross the
-bridge by entry name. Open classes, subclasses of a bridged class, singleton objects, suspend
-methods and members requiring other wire conversions need a static release. Changes to an
-existing class still require a static release.
+bridge by entry name. Suspend methods use the async bridge. Open classes, subclasses of a
+bridged class, singleton objects and members requiring other wire conversions need a static
+release. An eligible existing class is replaced as a whole when its native build contains
+the shell bridge: its methods and instance state belong to the replacement in Hermes.
+
+Cancellation is forwarded in both directions; the caller does not wait for remote `finally`.
+Updating existing native default-argument expressions remains a separate design issue.
 
 A hotfix must not split kernel state between the native and the polyfill; see
 [how_to_write_kernel.md](how_to_write_kernel.md#state).
@@ -164,12 +172,12 @@ means for locks.
 
 ## Removing symbols
 
-Removing a public `@RDMA` symbol needs a prior `@Deprecated` period, because older plugins
-may still call it:
+Every kernel module uses the same removal rule. A previously released `@RDMA` boundary
+can be removed when a working `R` polyfill preserves it or it was deprecated in an earlier
+release; otherwise release validation fails.
 
-- in an `internal` module the release is rejected;
-- in a user module it is a warning, and an `R` polyfill keeps the symbol working for old
-  plugins.
+Emulatable removed API keeps its `R` implementation for supported old plugins, even after
+a prior `@Deprecated` period.
 
 Restoring a removed class with R uses the same class ABI as F and the source snapshot saved
 at its last release. When the class cannot run in JS or its snapshot lacks the class ABI,

@@ -41,9 +41,18 @@ plugin awaits the result instead of passing a callback, and exceptions resume it
   the call form stays compatible.
 - **The kernel picks the dispatcher.** The framework only owns the launching scope; the body
   moves to IO with `withContext`, as in any Kotlin code.
+- **Native callers await JS through a slot.** A replaced suspend function suspends the
+  native caller instead of blocking its thread. Continuations stay in their owning runtime;
+  typed values, errors and completion IDs cross the bridge. Plugin callers use the same JS
+  body through the existing async entry without returning through native.
+- **Whole-class state ownership stays intact.** A suspend method on a native shell awaits
+  the corresponding method of the JS-owned replacement instance.
+- **Cancellation is a request, without joining remote cleanup.** The caller can complete
+  cancellation before the remote `finally`. An explicit cancellation flag preserves
+  `CancellationException` as coroutine control flow in both directions.
 
 ## Deferred
 
 - Overriding `open suspend` methods; plugin `suspend` functions passed to the kernel.
-- Hotfix slots for `suspend` functions (a native caller would have to suspend on a JS
-  result).
+- Updating existing native default-argument expressions, including their side effects,
+  before entering a replacement implementation.

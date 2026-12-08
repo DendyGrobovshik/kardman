@@ -28,6 +28,8 @@ void rdma_nativeInvokeScopeBlock1(int64_t blockId, int32_t changed, int32_t p1);
 int64_t rdma_componentBlock(const char* name);
 void rdma_nativeInvokeComponent(int64_t blockId, void* argsHandle);
 void rdma_nativeInvokeCallback(int64_t blockId, void* argsHandle);
+int64_t rdma_nativeStartSuspend(int64_t blockId, void* argsHandle, const char* pd, const char* rd, void* callbackHandle);
+void rdma_nativeCancelSuspend(int64_t id);
 // Hotfix slot (docs/design/runtime_rework.md §6): runs the JS implementation and
 // returns a NEW handle to its kernel-typed result. `*status`: 0 = ok, 1 = fall
 // through to the native implementation (calling thread cannot run JS), 2 = error
@@ -47,7 +49,9 @@ void rdma_nativeSetBlockParamDescs(int64_t blockId, const char* descs);
 int32_t rdma_nativeBlockCount(void);
 void rdma_nativeReleaseJsValue(int64_t valueId);
 void rdma_nativeInvokeContinuation(int64_t completionId, void* valueHandle);
-void rdma_nativeInvokeContinuationError(int64_t completionId, const char* serialized);
+void rdma_nativeInvokeContinuationError(int64_t completionId, const char* serialized, int32_t cancelled);
+// Hermes-thread only: launch guard after converting native arguments/defaults.
+int32_t rdma_nativeIsContinuationActive(int64_t completionId);
 void* rdma_vtableDispatch(int64_t vtablePtr, int32_t vtableId, void* argsHandle, const char* paramDescs,
                           const char* resultDesc, int32_t* status);
 void rdma_start(void* ctx);

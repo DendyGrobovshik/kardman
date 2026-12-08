@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "RdmaClassObjects.h"
+#include "RdmaAsyncCalls.h"
 #include "RdmaCompose.h"
 #include "RdmaComposerProxy.h"
 #include "RdmaRuntime.h"
@@ -384,11 +385,13 @@ static jobject boxStateValue(JNIEnv* env, jsi::Runtime& rt, const jsi::Value& v,
     throwTypeError(rt, "value does not fit the state type " + d.serialize());
 }
 
-void rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc) {
+bool rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc) {
     auto it = g_suspendContinuations.find(completionId);
     if (it != g_suspendContinuations.end()) {
         it->second.typeDesc = typeDesc;
+        return true;
     }
+    return false;
 }
 
 // ---------------------------------------------------------------- JNI cache
@@ -422,6 +425,7 @@ static bool initComposeJniCache(JNIEnv* env) {
         env->GetStaticMethodID(g_composeCache.composeHostClass, "onComponentsChanged", "()V");
     g_composeCache.suspendClass = cacheClass(env, "io/github/dendygrobovshik/kardman/runtime/RdmaSuspend");
     g_composeCache.suspendCancel = env->GetStaticMethodID(g_composeCache.suspendClass, "cancel", "(J)V");
+    g_composeCache.suspendAwait = env->GetStaticMethodID(g_composeCache.suspendClass, "awaitJs", "(J[Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;");
     g_composeCache.lambdaScopesClass = cacheClass(env, "io/github/dendygrobovshik/kardman/runtime/RdmaLambdaScopes");
     g_composeCache.lambdaScopesTrack = env->GetStaticMethodID(g_composeCache.lambdaScopesClass, "track",
         "(Landroidx/compose/runtime/Composer;)Landroidx/compose/runtime/RecomposeScope;");
@@ -454,6 +458,14 @@ static bool initComposeJniCache(JNIEnv* env) {
 
     g_composeCache.objectClass = cacheClass(env, "java/lang/Object");
     g_composeCache.objectCtor = env->GetMethodID(g_composeCache.objectClass, "<init>", "()V");
+    jclass unitClass = env->FindClass("kotlin/Unit");
+    jobject unit = env->GetStaticObjectField(unitClass, env->GetStaticFieldID(unitClass, "INSTANCE", "Lkotlin/Unit;"));
+    g_composeCache.unitInstance = env->NewGlobalRef(unit);
+    env->DeleteLocalRef(unit);
+    env->DeleteLocalRef(unitClass);
+    g_composeCache.cancellationClass = cacheClass(env, "java/util/concurrent/CancellationException");
+    g_composeCache.cancellationCtor = env->GetMethodID(g_composeCache.cancellationClass, "<init>", "(Ljava/lang/String;)V");
+    g_composeCache.cancellationInitCause = env->GetMethodID(g_composeCache.cancellationClass, "initCause", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;");
 
     // Capture the app's context ClassLoader for call-time lookups of app classes
     // on native-attached threads (see ComposeJniCache::appClassLoader).
@@ -1559,11 +1571,44 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext jvm) {
         });
     rdma.setProperty(rt, "registerContinuation", std::move(registerContinuationFn));
 
+    rdma.setProperty(rt, "completeSuspend", jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "completeSuspend"), 4,
+        [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+            if ((count != 3 && count != 4) || !args[0].isNumber()) throw jsi::JSError(r, "Invalid suspend completion");
+            const int64_t id = static_cast<int64_t>(args[0].getNumber());
+            const bool cancelled = count == 4 && args[3].isBool() && args[3].getBool();
+            const bool failed = !args[2].isNull() && !args[2].isUndefined();
+            if (failed && !args[2].isObject()) throw jsi::JSError(r, "Expected a suspend exception object");
+            if (id < 0) {
+                if (auto completion = rdmaTakeNativeSuspend(id)) {
+                    if (failed) {
+                        auto error = fromJsErrorObject(r, args[2].asObject(r));
+                        completion(&r, jsi::Value::undefined(), &error, cancelled);
+                    } else completion(&r, args[1], nullptr, false);
+                }
+            } else {
+                auto entry = g_suspendContinuations.find(id);
+                if (entry != g_suspendContinuations.end()) {
+                    auto callback = failed ? entry->second.onError : entry->second.onResult;
+                    g_suspendContinuations.erase(entry);
+                    if (cancelled && failed) args[2].asObject(r).setProperty(r, "__rdmaCancellation", true);
+                    try { callback->call(r, failed ? args[2] : args[1]); }
+                    catch (const jsi::JSError& e) { rdmaUncaughtException(fromJSError(r, e), ""); }
+                }
+            }
+            return jsi::Value::undefined();
+        }));
+
+
     // The plugin cancelled the coroutine waiting for completion `id`: cancel the kernel call.
     auto cancelContinuationFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "cancelContinuation"), 1,
         [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
             if (count < 1 || !args[0].isNumber()) return jsi::Value::undefined();
+            const int64_t id = (int64_t)args[0].getNumber();
+            // Drop the JS captures immediately, even if the native body never starts.
+            if (!g_suspendContinuations.erase(id)) return jsi::Value::undefined();
+            rdmaCancelJsSuspend(r, id);
             JNIEnv* e = getEnv(g_composeCache.jvm);
             if (!e || !g_composeCache.suspendClass || !g_composeCache.suspendCancel) return jsi::Value::undefined();
             e->CallStaticVoidMethod(g_composeCache.suspendClass, g_composeCache.suspendCancel, (jlong)args[0].getNumber());
@@ -1759,6 +1804,8 @@ static void runSuspendError(jsi::Runtime& rt, jlong completionId, jobject throwa
         if (env) {
             RdmaExceptionInfo info = fromJniThrowable(env, (jthrowable)throwableGlobal);
             jsi::Object err = makeJsErrorObject(rt, info);
+            if (env->IsInstanceOf(throwableGlobal, g_composeCache.cancellationClass))
+                err.setProperty(rt, "__rdmaCancellation", true);
             jsi::Value errValue(rt, err);
             const jsi::Value* callArgs = &errValue;
             onError->call(rt, callArgs, static_cast<size_t>(1));
@@ -1829,40 +1876,27 @@ Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeInvokeScope
     throwIfError(env, err);
 }
 
+namespace facebook { namespace rdma {
+jobject rdmaLambdaCallJni(JNIEnv* env, jlong blockId, jobjectArray args, const std::string& resultDesc);
+} }
+
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeInvokeCallback(
     JNIEnv* env, jclass, jlong blockId, jobjectArray args) {
     using namespace facebook::rdma;
-    jobjectArray argsGlobal = args ? (jobjectArray)env->NewGlobalRef(args) : nullptr;
-    rdmaPostJs([blockId, argsGlobal] {
-        facebook::jsi::Runtime* rt = getRdmaRuntime();
-        if (rt) {
-            runCallback(*rt, blockId, argsGlobal);
-        }
-        deleteGlobalRef(argsGlobal);
-    });
+    jobject result = rdmaLambdaCallJni(env, blockId, args, "kotlin.Unit");
+    if (result) env->DeleteLocalRef(result);
 }
-
-namespace facebook { namespace rdma {
-jobject rdmaLambdaCallJni(JNIEnv* env, jlong blockId, jobjectArray args, const std::string& resultDesc);
-} }
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeInvokeLambda(
     JNIEnv* env, jclass, jlong blockId, jobjectArray args) {
     using namespace facebook::rdma;
-    // A lambda with a result: the caller waits for the value (rework §6.4 routing).
     const std::string resultDesc = rdmaBlockResultDesc(blockId);
-    if (!resultDesc.empty()) return rdmaLambdaCallJni(env, blockId, args, resultDesc);
-    jobjectArray argsGlobal = args ? (jobjectArray)env->NewGlobalRef(args) : nullptr;
-    rdmaPostJs([blockId, argsGlobal] {
-        facebook::jsi::Runtime* rt = getRdmaRuntime();
-        if (rt) {
-            runLambda(*rt, blockId, argsGlobal);
-        }
-        deleteGlobalRef(argsGlobal);
-    });
-    return nullptr; // async: no result
+    jobject result = rdmaLambdaCallJni(env, blockId, args, resultDesc);
+    if (env->ExceptionCheck()) return nullptr;
+    return resultDesc.empty() || resultDesc == "kotlin.Unit"
+        ? env->NewLocalRef(g_composeCache.unitInstance) : result;
 }
 
 namespace facebook {
@@ -1917,7 +1951,7 @@ struct JniJsCall {
 // return value: the result as a new local reference, `fallthrough` when the runtime is
 // not up yet, or a thrown `RdmaException` (JS exception or timeout).
 jobject callJsForJni(JNIEnv* env, jobjectArray args, jobject fallthrough, const std::string& what,
-                     std::function<jobject(jsi::Runtime&, jobjectArray)> run) {
+                     std::function<jobject(jsi::Runtime&, jobjectArray)> run, bool requireRuntime = false) {
     auto call = std::make_shared<JniJsCall>();
     call->jvm = g_composeCache.jvm;
     call->argsGlobal = args ? env->NewGlobalRef(args) : nullptr;
@@ -1946,7 +1980,15 @@ jobject callJsForJni(JNIEnv* env, jobjectArray args, jobject fallthrough, const 
         throwIfError(env, call->error);
         return nullptr;
     }
-    if (!call->ran) return fallthrough;
+    if (!call->ran) {
+        if (requireRuntime) {
+            RdmaExceptionInfo error;
+            error.originalExceptionType = "IllegalStateException";
+            error.message = "Cannot invoke " + what + ": Hermes is not running";
+            throwIfError(env, error);
+        }
+        return fallthrough;
+    }
     jobject local = call->resultGlobal ? env->NewLocalRef(call->resultGlobal) : nullptr;
     call->releaseAll();
     return local;
@@ -1982,7 +2024,88 @@ jobject rdmaSlotInvokeJni(JNIEnv* env, jlong blockId, jobjectArray args, jstring
                         });
 }
 
-// A native call of a plugin lambda that returns a value: runs on the Hermes thread from
+
+// Registers native continuation state before posting. Cancellation can remove it from
+// any thread; only Hermes touches the JS implementation and its result.
+jobject rdmaSuspendAwaitJni(JNIEnv* env, jlong blockId, jobjectArray args, jstring pd, jstring rd, jobject continuation) {
+    return env->CallStaticObjectMethod(g_composeCache.suspendClass, g_composeCache.suspendAwait, blockId, args, pd, rd, continuation);
+}
+
+static jlong rdmaSuspendStartJni(JNIEnv* env, jlong blockId, jobjectArray args, jstring pdJ, jstring rdJ, jobject callback) {
+    struct Call {
+        jobject callback;
+        jobject args;
+        ~Call() {
+            if (auto env = getEnv(g_composeCache.jvm)) {
+                env->DeleteGlobalRef(callback);
+                if (args) env->DeleteGlobalRef(args);
+            }
+        }
+    };
+    auto call = std::make_shared<Call>();
+    call->callback = env->NewGlobalRef(callback);
+    call->args = env->NewGlobalRef(args);
+    const auto pd = jstringUtf8(env, pdJ), rd = jstringUtf8(env, rdJ);
+    const auto id = rdmaRegisterNativeSuspend([call, rd](jsi::Runtime* rt, const jsi::Value& value, const RdmaExceptionInfo* error, bool cancelled) {
+        auto env = getEnv(g_composeCache.jvm);
+        JniLocalFrame frame(env);
+        jobject result = nullptr;
+        jthrowable failure = nullptr;
+        if (error) {
+            failure = makeRdmaException(env, *error);
+            if (cancelled) {
+                auto message = env->NewStringUTF(error->message.c_str());
+                auto cancellation = static_cast<jthrowable>(env->NewObject(g_composeCache.cancellationClass, g_composeCache.cancellationCtor, message));
+                env->CallObjectMethod(cancellation, g_composeCache.cancellationInitCause, failure);
+                failure = cancellation;
+            }
+        }
+        else {
+            try {
+                result = rd.empty() || rd == "kotlin.Unit" ? env->NewLocalRef(g_composeCache.unitInstance)
+                    : rdmaJsToJniTyped(env, *rt, g_composeCache.jvm, value, rd);
+            } catch (const jsi::JSError& e) { failure = makeRdmaException(env, fromJSError(*rt, e)); }
+        }
+        env->CallObjectMethod(call->callback, g_composeCache.functionInvoke[2], result, failure);
+        if (rt) checkAndThrowJs(env, *rt);
+        else if (env->ExceptionCheck()) env->ExceptionClear();
+    });
+    const std::weak_ptr<Call> pendingCall = call;
+    rdmaPostJs([pendingCall, id, blockId, pd] {
+        auto call = pendingCall.lock();
+        if (!call || !rdmaNativeSuspendActive(id)) return;
+        auto rt = getRdmaRuntime();
+        try {
+            if (!rt) {
+                RdmaExceptionInfo error; error.originalExceptionType = "IllegalStateException";
+                error.message = "Hermes is not running";
+                rdmaFailNativeSuspend(id, nullptr, error);
+                return;
+            }
+            auto fn = rdmaBlockGet(blockId);
+            if (!fn) throw jsi::JSError(*rt, "Suspend implementation is no longer registered");
+            auto env = getEnv(g_composeCache.jvm);
+            JniLocalFrame frame(env);
+            auto descs = splitDescs(pd);
+            const auto n = env->GetArrayLength(static_cast<jobjectArray>(call->args));
+            std::vector<jsi::Value> argv;
+            argv.reserve(n + 1);
+            argv.emplace_back(static_cast<double>(id));
+            for (jsize i = 0; i < n; ++i) {
+                auto arg = env->GetObjectArrayElement(static_cast<jobjectArray>(call->args), i);
+                argv.push_back(marshalByTypeDesc(*rt, g_composeCache.jvm, arg, descs.at(i)));
+                if (arg) env->DeleteLocalRef(arg);
+            }
+            env->DeleteGlobalRef(call->args); call->args = nullptr;
+            fn->call(*rt, static_cast<const jsi::Value*>(argv.data()), argv.size());
+        } catch (const jsi::JSError& e) { rdmaFailNativeSuspend(id, rt, fromJSError(*rt, e)); }
+    });
+    return id;
+}
+
+static void rdmaCancelNativeSuspend(int64_t id) { rdmaCancelNativeSuspendCall(id); }
+
+// A native call of any ordinary plugin lambda: runs on the Hermes thread from
 // any calling thread, like a hotfix slot; arguments and the result are converted by the
 // block's descriptors; a JS exception or a timeout is thrown as `RdmaException`.
 jobject rdmaLambdaCallJni(JNIEnv* env, jlong blockId, jobjectArray args, const std::string& resultDesc) {
@@ -1996,7 +2119,7 @@ jobject rdmaLambdaCallJni(JNIEnv* env, jlong blockId, jobjectArray args, const s
                             auto fn = rdmaBlockGet(blockId);
                             if (!fn) throw jsi::JSError(rt, "the plugin lambda is no longer registered");
                             return callJsTyped(rt, fn, argsGlobal, pd, resultDesc);
-                        });
+                        }, true);
 }
 
 // The calculation of a plugin derived state. Its state reads must run on the thread that
@@ -2125,6 +2248,23 @@ Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeReleaseJsVa
 }
 
 // -------------------------------------------------------------- suspend resume
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeStartSuspend(
+    JNIEnv* env, jclass, jlong blockId, jobjectArray args, jstring pd, jstring rd, jobject callback) {
+    return facebook::rdma::rdmaSuspendStartJni(env, blockId, args, pd, rd, callback);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeCancelSuspend(JNIEnv*, jclass, jlong id) {
+    facebook::rdma::rdmaCancelNativeSuspend(id);
+}
+
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeIsContinuationActive(
+    JNIEnv*, jclass, jlong completionId) {
+    return facebook::rdma::g_suspendContinuations.count(completionId) ? JNI_TRUE : JNI_FALSE;
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_dendygrobovshik_kardman_runtime_RdmaComposeHost_nativeInvokeContinuation(

@@ -31,17 +31,15 @@ interface RdmaBlockFunction {
     val blockId: Long
 }
 
-// A lambda without a result posts the call (fire-and-forget); one with a result waits for
-// the value on the Hermes thread, routed like a hotfix slot (docs/internals/blocks_and_lambdas.md).
-internal fun rdmaInvokeBlock(ref: RdmaBlockRef, args: Array<Any?>, paramDescs: String, resultDesc: String): Any? {
-    val result = if (resultDesc.isEmpty() || resultDesc == "kotlin.Unit") {
-        RdmaComposeHost.nativeInvokeLambda(ref.id, args)
-    } else {
-        rdmaCallBlock(ref.id, args, paramDescs, resultDesc)
+// Ordinary lambdas are synchronous, including Unit. The holder stays reachable until
+// completion, including exceptional completion (docs/internals/blocks_and_lambdas.md).
+internal fun rdmaInvokeBlock(ref: RdmaBlockRef, args: Array<Any?>, paramDescs: String, resultDesc: String): Any? =
+    try {
+        val result = rdmaCallBlock(ref.id, args, paramDescs, resultDesc)
+        if (resultDesc.isEmpty() || resultDesc == "kotlin.Unit") Unit else result
+    } finally {
+        ref.touch()
     }
-    ref.touch()
-    return result
-}
 
 class RdmaFunction0<R>(id: Long, private val paramDescs: String = "", private val resultDesc: String = "") : () -> R, RdmaBlockFunction {
     private val ref = RdmaBlockRef(id).withParamDescs(paramDescs)

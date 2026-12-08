@@ -58,6 +58,15 @@ compile_polyfill() { # compile_polyfill <dir> <generation>...
     done
     [ "${#sources[@]}" -gt 0 ] || return 0
 
+    # Link against the very same dependency KLIBs the host's shared runtime exports.
+    "$ROOT_DIR/gradlew" -p "$ROOT_DIR" :shared-runtime:exportPolyfillLibraries --console=plain >/dev/null
+    local polyfill_dependencies
+    polyfill_dependencies="$(python3 - "$ROOT_DIR/shared-runtime/build/rdma/polyfill-libraries.json" <<'PYLIB'
+import json, sys
+paths = json.load(open(sys.argv[1]))
+print("implementation(files(" + ", ".join(json.dumps(p) for p in paths) + "))")
+PYLIB
+)"
     local scratch
     scratch="$(mktemp -d)"
     mkdir -p "$scratch/src"
@@ -76,7 +85,7 @@ kotlin {
         // Named like the shared runtime the polyfill runs on (see rdma-plugin-gradle-plugin).
         compilerOptions { freeCompilerArgs.addAll("-Xir-minimized-member-names=false", "-Xir-dce=false") }
     }
-    sourceSets { jsMain { kotlin.srcDir("$scratch/src") } }
+    sourceSets { jsMain { kotlin.srcDir("$scratch/src"); dependencies { $polyfill_dependencies } } }
 }
 EOF
     "$ROOT_DIR/gradlew" -p "$scratch" jsProductionExecutableCompileSync --console=plain >/dev/null

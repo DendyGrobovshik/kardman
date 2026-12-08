@@ -173,7 +173,6 @@ object RdmaSymbolIndexer {
     private fun hotfixBlockerOf(fn: IrSimpleFunction, isRdma: Boolean): String? = when {
         !isRdma -> null
         fn.hasAnnotation(COMPOSABLE_ANNOTATION) -> "it is a @Composable widget"
-        fn.isSuspend -> "it is a suspend function"
         (functionParameters(fn).map { it.type } + fn.returnType).any(::containsFunctionType) ->
             "it has a function-typed parameter or result"
         else -> null
@@ -389,6 +388,7 @@ object RdmaSymbolIndexer {
                             RdmaContentHasher.sha256(text.substring(start, end)), false, range,
                             emulatable = emulatableOf(decl, refs), nativeRefs = refs,
                             signature = signatureOf(decl.parameters.filter { it.kind == IrParameterKind.Regular }, text),
+                            suspend = decl.isSuspend,
                         ))
                         irToNode[decl] = fqn
                         return
@@ -405,6 +405,7 @@ object RdmaSymbolIndexer {
                     nativeRefs = nativeRefs(decl),
                     deprecated = decl.hasAnnotation(DEPRECATED_ANNOTATION),
                     signature = functionSignatureOf(decl, text),
+                    suspend = decl.isSuspend,
                     returnType = if (isRdma) resultType(decl.returnType) else null,
                     hotfixBlocker = if (memberOfClass) null else hotfixBlockerOf(decl, isRdma),
                 )
@@ -531,7 +532,7 @@ object RdmaSymbolIndexer {
     // The materializer emits standalone Kotlin stubs in the original package. Collect the
     // signatures of dependencies as well: the source of a cross-module function is unavailable.
     private fun recordBridgeFunction(fn: IrSimpleFunction, functions: MutableMap<String, RdmaPolyfillCallable>) {
-        if (!fn.hasAnnotation(RDMA_ANNOTATION) || fn.isSuspend || fn.hasAnnotation(COMPOSABLE_ANNOTATION)) return
+        if (!fn.hasAnnotation(RDMA_ANNOTATION) || fn.hasAnnotation(COMPOSABLE_ANNOTATION)) return
         val fqn = fn.fqNameWhenAvailable ?: return
         if (fqn.parent() != fn.getPackageFragment().packageFqName || fqn.asString() in functions) return
         val type = fn.returnType
@@ -541,7 +542,7 @@ object RdmaSymbolIndexer {
                 scalar + if (type.isNullable()) "?" else ""
             else -> "dynamic"
         }
-        functions[fqn.asString()] = RdmaPolyfillCallable(fqn.asString(), signatureOf(functionParameters(fn), null), result)
+        functions[fqn.asString()] = RdmaPolyfillCallable(fqn.asString(), signatureOf(functionParameters(fn), null), result, fn.isSuspend)
     }
 
     private fun collectUses(

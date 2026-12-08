@@ -108,13 +108,14 @@ object RdmaSlots {
 private val NOT_RUN = Any()
 
 /**
- * Calls plugin block [blockId] and waits for its result (a lambda with a result): on the
+ * Calls an ordinary plugin block [blockId] synchronously (including Unit): on the
  * Hermes thread directly, through the rendezvous from the UI thread, through the low queue
- * with a timeout from any other thread. Null when the runtime is not running yet.
+ * with a timeout from any other thread. Fails if the runtime is not running.
  */
 fun rdmaCallBlock(blockId: Long, args: Array<Any?>, paramDescs: String, resultDesc: String): Any? {
     val r = RdmaSlots.invokeNative(blockId, args, paramDescs, resultDesc, NOT_RUN)
-    return if (r === NOT_RUN) null else r
+    check(r !== NOT_RUN) { "Cannot invoke lambda #$blockId: Hermes is not running" }
+    return r
 }
 
 /** `RDMA.installSlot` → Kotlin (registered in the C ABI function registry). */

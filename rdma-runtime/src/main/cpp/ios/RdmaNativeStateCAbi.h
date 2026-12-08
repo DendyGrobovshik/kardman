@@ -291,7 +291,8 @@ namespace rdma {
 // suspend function being invoked. Called by the generated `RDMA._<name>Async`
 // host function before it starts the kernel suspend body. The descriptor is a
 // leaf FQN, `list:<elem>`, or `map:<key>:<value>`. Defined in RdmaComposeCAbi.cpp.
-void rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc);
+// Returns false if cancellation already removed the JS continuation; do not launch.
+bool rdmaRegisterSuspendResultType(int64_t completionId, const std::string& typeDesc);
 
 // C-ABI variant of RdmaObjectNativeState: owns a StableRef handle (void*) and
 // disposes it when the JSI object is collected. The generated per-class
