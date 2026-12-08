@@ -26,6 +26,13 @@ Plugin composables run in JS, but every composer operation they perform
 the native `Composer`. Kernel widgets compose natively. Values the plugin `remember`s live in
 the native slot table as `JsValueHolder`s.
 
+Dynamically replaced kernel composables use this same protocol. A native slot hands its
+active Composer to the normalized JS implementation; package callers keep the existing
+widget call form. There is no independent JS composition or state migration. Non-Unit
+composable results are marshalled through ordinary typed bridge conversions. See
+[hotfix_slots.md](hotfix_slots.md#composable-replacements) for defaults, thread ownership,
+changed flags and activation limits.
+
 The plugin therefore gets only the **base protocol** — the structural `Composer` methods
 needed for `if`/`for`/`when`, `remember`, `changed`/skipping and state — plus kernel widgets
 and the bridged effects. Everything else in `androidx.compose.*` is rejected by the plugin

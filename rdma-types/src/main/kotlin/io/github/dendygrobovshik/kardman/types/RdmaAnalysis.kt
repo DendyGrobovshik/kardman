@@ -49,9 +49,9 @@ data class RdmaSourceRange(
  * the whole declaration for everything else, so class-member changes are detected independently.
  *
  * [emulatable] is `false` when the symbol cannot have a JS polyfill: it calls code that does not
- * exist in the plugin runtime ([nativeRefs]) and has no manual polyfill, or it is a widget (the
- * materializer cannot build widget polyfills yet). Such symbols are non-emulatable anchors that
- * set the `floor` (§5.2, §5.3).
+ * exist in the guest runtime ([nativeRefs]) and has no manual polyfill, or another blocker
+ * prevents one portable implementation. Composables follow the same rule. Such symbols are
+ * non-emulatable anchors that set the `floor` (§5.2, §5.3).
  *
  * [deprecated] is `true` when the declaration is annotated with Kotlin's `@Deprecated` — the
  * migration signal; mandatory before removal without a working R polyfill (§7.1, S3).
@@ -72,16 +72,19 @@ data class RdmaDeclaration(
     val isRdma: Boolean,
     val sourceRange: RdmaSourceRange? = null,
     val emulatable: Boolean = true,
+    /** A source/ABI reason independent of native dependencies (for example, differing actual bodies). */
+    val emulationBlocker: String? = null,
     val deprecated: Boolean = false,
     val isMutable: Boolean = false,
     val signature: List<RdmaParameterSignature>? = null,
     /**
      * Why a change of this top-level function cannot be shipped as a hotfix yet (some call
      * sites could not run the new version, docs/design/runtime_rework.md §2.7, §6.8);
-     * null when it can. Classes and properties are never hotfixable yet, whatever this says.
+     * null when it can. Classes use their separate whole-class eligibility metadata.
      */
     val hotfixBlocker: String? = null,
     val suspend: Boolean = false,
+    val composable: Boolean = false,
     /** External declarations this one calls that do not exist in the plugin runtime (§5.2). */
     val nativeRefs: List<String> = emptyList(),
     /** A property's value type FQN (`enum:<fqn>` for an enum); decides the runtime-local exemption (§6.6). */
@@ -159,6 +162,7 @@ data class RdmaAnalysis(
     val uses: List<RdmaUse> = emptyList(),
     val polyfills: List<RdmaPolyfill> = emptyList(),
     val bridgeFunctions: List<RdmaPolyfillCallable> = emptyList(),
+    val bridgeApi: RdmaManifest? = null,
 )
 
 /** The public class surface to restore when an older host or plugin needs a JS implementation. */
@@ -178,6 +182,7 @@ data class RdmaPolyfillCallable(
     val parameters: List<RdmaParameterSignature> = emptyList(),
     val resultType: String = "dynamic",
     val suspend: Boolean = false,
+    val api: RdmaFunctionInfo? = null,
 )
 
 /** The committed baseline in `versions/<moduleId>/rdma_hashes.json`. */
@@ -194,4 +199,5 @@ data class RdmaSignaturesFile(
     val signatures: Map<String, List<RdmaSignatureEntry>> = emptyMap(),
     val returnTypes: Map<String, String> = emptyMap(),
     val suspendFunctions: Set<String> = emptySet(),
+    val composableFunctions: Set<String> = emptySet(),
 )

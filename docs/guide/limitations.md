@@ -63,12 +63,15 @@ What does not work yet, in one place. Each item names the workaround where there
 
 ## Hotfixes
 
-Top-level `@RDMA` functions, including suspend, can be replaced when they are not widgets
-and have no function-typed parameters or results. Eligible classes use whole-class
-replacement, including suspend methods. Both require the corresponding bridge in the
-target native host; unsupported shapes need an app update.
-New widgets cannot be delivered as polyfills yet, so a plugin using a widget added after an
-app version needs `rdmaMinHost` at least that version.
+Top-level ordinary and suspend `@RDMA` functions can be replaced without function-typed
+parameters/results. Top-level `@Composable @RDMA` functions can also be replaced or added
+as polyfills: supported widget parameters include callbacks/content, and results may be
+`Unit` or supported bridge values, excluding function-typed results. Compose APIs outside
+the guest allowlist remain native anchors. A composable's `floor` follows these anchors
+and the host's bridge capabilities rather than its annotation alone.
+Eligible classes use whole-class replacement, including suspend methods. Existing native
+callers require slots in their baked binary; compiling with a new SDK cannot retrofit
+those slots. Unsupported shapes need an app update.
 See [hotfix_and_releases.md](hotfix_and_releases.md#what-a-hotfix-can-change).
 
 ## Threads

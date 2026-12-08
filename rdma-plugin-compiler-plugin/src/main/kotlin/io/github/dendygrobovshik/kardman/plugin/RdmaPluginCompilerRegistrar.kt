@@ -29,6 +29,7 @@ import kotlinx.serialization.builtins.serializer
 import java.net.URLDecoder
 
 object RdmaPluginKeys {
+    val POLYFILL: CompilerConfigurationKey<String> = CompilerConfigurationKey.create("polyfill")
     val MANIFEST: CompilerConfigurationKey<String> = CompilerConfigurationKey.create("rdmaManifest")
     val PLUGIN_PACKAGE: CompilerConfigurationKey<String> = CompilerConfigurationKey.create("pluginPackage")
     val REGISTER_COMPONENT_FQN: CompilerConfigurationKey<String> = CompilerConfigurationKey.create("registerComponentFqn")
@@ -47,6 +48,7 @@ class RdmaPluginCommandLineProcessor : CommandLineProcessor {
     override val pluginId: String = "rdma-plugin-compiler-plugin"
 
     override val pluginOptions: Collection<AbstractCliOption> = listOf(
+        CliOption("polyfill", "<true|false>", "Run shared Compose source preparation for a kernel polyfill", required = false),
         CliOption("rdmaManifest", "<path>", "Path(s) to rdma_api.json, joined by the platform path separator", required = false),
         CliOption("pluginPackage", "<package>", "Package of the plugin module", required = false),
         CliOption("registerComponentFqn", "<fqn>", "Fully-qualified name of the kernel internals registerComponent placeholder", required = false),
@@ -63,6 +65,7 @@ class RdmaPluginCommandLineProcessor : CommandLineProcessor {
 
     override fun processOption(option: AbstractCliOption, value: String, configuration: CompilerConfiguration) {
         when (option.optionName) {
+            "polyfill" -> configuration.put(RdmaPluginKeys.POLYFILL, value)
             "rdmaManifest" -> configuration.put(RdmaPluginKeys.MANIFEST, value)
             "pluginPackage" -> configuration.put(RdmaPluginKeys.PLUGIN_PACKAGE, value)
             "registerComponentFqn" -> configuration.put(RdmaPluginKeys.REGISTER_COMPONENT_FQN, value)
@@ -111,8 +114,9 @@ class RdmaPluginCompilerRegistrar : CompilerPluginRegistrar() {
             moduleDeps = moduleDeps,
             floorMap = floorMap,
             declaredMinHost = configuration.get(RdmaPluginKeys.MIN_HOST)?.toIntOrNull() ?: 0,
+            emitKernelStubs = configuration.get(RdmaPluginKeys.POLYFILL) != "true",
         )
-        FirExtensionRegistrarAdapter.registerExtension(RdmaPluginFirExtensionRegistrar())
+        FirExtensionRegistrarAdapter.registerExtension(RdmaPluginFirExtensionRegistrar(configuration.get(RdmaPluginKeys.POLYFILL) == "true"))
         IrGenerationExtension.registerExtension(RdmaPluginGenerationExtension())
     }
 

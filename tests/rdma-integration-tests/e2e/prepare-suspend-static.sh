@@ -11,22 +11,16 @@ cd "$ROOT"
 source "$ROOT/scripts/android-sdk.sh"
 ensure_android_sdk "$ROOT"
 VERSIONS="$WORK/versions"
-SOURCE="$ROOT/tests/stand/kernel/internal/src/commonMain/kotlin/com/example/kernel/internal/services/SuspendReplacementProbe.kt"
+SCENARIO="${3:-suspend}"
+case "$SCENARIO" in
+    suspend) FIXTURE=SuspendReplacementProbe.kt ;;
+    composable) FIXTURE=ComposableReplacementProbe.kt ;;
+    *) echo "Unknown fixture: $SCENARIO" >&2; exit 2 ;;
+esac
+SOURCE="$ROOT/tests/stand/kernel/internal/src/commonMain/kotlin/com/example/kernel/internal/services/$FIXTURE"
 cp "$SOURCE" "$WORK/before-native-v2.kt"
 trap 'cp "$WORK/before-native-v2.kt" "$SOURCE"' EXIT
-python3 - "$SOURCE" "$WORK/original.kt" <<'PY'
-from pathlib import Path
-import sys
-p=Path(sys.argv[1]); text=p.read_text()
-assert text == Path(sys.argv[2]).read_text(), 'Fixture changed; prepare a fresh scenario'
-text=text.replace('return n + 1', 'return n + 100').replace('): Int = n + 1', '): Int = n + 100')
-text=text.replace('return nativeReplacementPrice(n) + 1', 'return nativeReplacementPrice(n) + 100')
-text=text.replace('return value + 1L', 'return value + 100L').replace('return SuspendReplacementCounter(30)', 'return SuspendReplacementCounter(40)')
-text=text.replace('listOf(1, 2)', 'listOf(100, 200)').replace('mapOf("version" to 1)', 'mapOf("version" to 2)')
-text=text.replace('value += delta + 1', 'value += delta + 100').replace('suspend-native-v1', 'suspend-js-v2')
-text=text.replace('suspend fun replacementUnit(token: String) { delay(5)', 'suspend fun replacementUnit(token: String) { delay(6)')
-p.write_text(text)
-PY
+python3 "$ROOT/tests/rdma-integration-tests/e2e/patch-replacement-fixture.py" "$SCENARIO" "$SOURCE" "$WORK/original.kt"
 g() { ./gradlew --offline --console=plain --no-configuration-cache -PrdmaVersionsDir="$VERSIONS" "$@"; }
 g :tests:stand:kernel:internal:compileAndroidMain
 scripts/release.sh static-release \

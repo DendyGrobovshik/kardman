@@ -33,11 +33,12 @@ import java.io.File
  *    way back to its non-emulatable anchors).
  *
  * The result is keyed by polyfill-node FQN (the same granularity as `RdmaAnalysis.uses`); a node
- * absent from the map has `floor = 0`. Only non-emulatable anchors set the lower bound.
+ * absent from the map has `floor = 0`. Availability seeds also constrain APIs whose F
+ * could not be delivered to an older native host; callers inherit them in the same walk.
  */
 object RdmaFloor {
 
-    fun compute(changelog: Changelog, analysis: RdmaAnalysis): Map<String, Int> {
+    fun compute(changelog: Changelog, analysis: RdmaAnalysis, availabilityFloors: Map<String, Int> = emptyMap()): Map<String, Int> {
         val introduction = RdmaChangelog.introductionVersions(changelog, analysis.moduleId)
 
         val anchors = analysis.declarations
@@ -50,9 +51,10 @@ object RdmaFloor {
             reverse.getOrPut(use.to) { mutableSetOf() }.add(use.from)
         }
 
+        val seeds = anchors.associateWith { introduction[it] ?: 0 }.toMutableMap()
+        for ((symbol, minimum) in availabilityFloors) seeds[symbol] = maxOf(seeds[symbol] ?: 0, minimum)
         val floor = mutableMapOf<String, Int>()
-        for (anchor in anchors) {
-            val anchorFloor = introduction[anchor] ?: 0
+        for ((anchor, anchorFloor) in seeds) {
             val visited = mutableSetOf<String>()
             val stack = ArrayDeque<String>()
             stack.addLast(anchor)

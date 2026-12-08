@@ -40,6 +40,7 @@ const val STUB_FILE_PREFIX = "RdmaKernelStubs_"
 
 object RdmaPluginTransformState {
     var outputDir: String = ""
+    private var emitKernelStubs: Boolean = true
     var pluginPackage: String = "com.example.plugin"
     var registerComponentFqn: String = "com.example.kernel.registerComponent"
     var kernelRootPackage: String = ""
@@ -103,9 +104,11 @@ object RdmaPluginTransformState {
         moduleDeps: List<String>,
         floorMap: Map<String, Int>,
         declaredMinHost: Int = 0,
+        emitKernelStubs: Boolean = true,
     ) {
         reset()
         this.declaredMinHost = declaredMinHost
+        this.emitKernelStubs = emitKernelStubs
         outputDir?.let { this.outputDir = it }
         pluginPackage?.let { this.pluginPackage = it }
         registerComponentFqn?.let { this.registerComponentFqn = it }
@@ -135,6 +138,12 @@ object RdmaPluginTransformState {
         functions = allFunctions
         enums = allEnums
         rawManifests = raw
+    }
+
+    fun isGeneratedSource(path: String?): Boolean {
+        if (emitKernelStubs) return false // Only the polyfill preparation pass reads these inputs.
+        val name = path?.substringAfterLast('/') ?: return false
+        return name == "RdmaRuntimeBridge.kt" || name.startsWith(STUB_FILE_PREFIX)
     }
 
     fun recordUsedSymbol(fqn: String) {
@@ -288,7 +297,7 @@ object RdmaPluginTransformState {
             outDir.mkdirs()
             File(outDir, outName).writeText(content)
         }
-        writeKernelStubs(outDir)
+        if (emitKernelStubs) writeKernelStubs(outDir)
         return writeContract(outDir)
     }
 

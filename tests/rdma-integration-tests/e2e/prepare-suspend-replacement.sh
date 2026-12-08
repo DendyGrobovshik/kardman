@@ -47,22 +47,16 @@ for source in (root / 'tests/stand/iosApp/build/generated/rdma/hbc').iterdir():
 subprocess.run(['codesign', '--force', '--deep', '--sign', '-', str(app)], check=True)
 PY
 fi
-SOURCE="$ROOT/tests/stand/kernel/internal/src/commonMain/kotlin/com/example/kernel/internal/services/SuspendReplacementProbe.kt"
+SCENARIO="${3:-suspend}"
+case "$SCENARIO" in
+    suspend) FIXTURE=SuspendReplacementProbe.kt ;;
+    composable) FIXTURE=ComposableReplacementProbe.kt ;;
+    *) echo "Unknown fixture: $SCENARIO" >&2; exit 2 ;;
+esac
+SOURCE="$ROOT/tests/stand/kernel/internal/src/commonMain/kotlin/com/example/kernel/internal/services/$FIXTURE"
 cp "$SOURCE" "$WORK/original.kt"
 trap 'cp "$WORK/original.kt" "$SOURCE"' EXIT
-python3 - "$SOURCE" <<'PY'
-from pathlib import Path
-import sys
-p=Path(sys.argv[1]); text=p.read_text()
-assert 'suspend-native-v1' in text and 'return n + 1' in text
-text=text.replace('return n + 1', 'return n + 100').replace('): Int = n + 1', '): Int = n + 100')
-text=text.replace('return nativeReplacementPrice(n) + 1', 'return nativeReplacementPrice(n) + 100')
-text=text.replace('return value + 1L', 'return value + 100L').replace('return SuspendReplacementCounter(30)', 'return SuspendReplacementCounter(40)')
-text=text.replace('listOf(1, 2)', 'listOf(100, 200)').replace('mapOf("version" to 1)', 'mapOf("version" to 2)')
-text=text.replace('value += delta + 1', 'value += delta + 100').replace('suspend-native-v1', 'suspend-js-v2')
-text=text.replace('suspend fun replacementUnit(token: String) { delay(5)', 'suspend fun replacementUnit(token: String) { delay(6)')
-p.write_text(text)
-PY
+python3 "$ROOT/tests/rdma-integration-tests/e2e/patch-replacement-fixture.py" "$SCENARIO" "$SOURCE"
 g :tests:stand:kernel:internal:compileAndroidMain
 scripts/release.sh dynamic-release \
     "$ROOT/tests/stand/kernel/internal/build/generated/rdma/kernel_manifest_android.json" \

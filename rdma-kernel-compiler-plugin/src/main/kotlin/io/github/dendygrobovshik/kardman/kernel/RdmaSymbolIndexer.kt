@@ -172,8 +172,8 @@ object RdmaSymbolIndexer {
      */
     private fun hotfixBlockerOf(fn: IrSimpleFunction, isRdma: Boolean): String? = when {
         !isRdma -> null
-        fn.hasAnnotation(COMPOSABLE_ANNOTATION) -> "it is a @Composable widget"
-        (functionParameters(fn).map { it.type } + fn.returnType).any(::containsFunctionType) ->
+        containsFunctionType(fn.returnType) -> "it has a function-typed result"
+        !fn.hasAnnotation(COMPOSABLE_ANNOTATION) && (functionParameters(fn).map { it.type } + fn.returnType).any(::containsFunctionType) ->
             "it has a function-typed parameter or result"
         else -> null
     }
@@ -315,13 +315,11 @@ object RdmaSymbolIndexer {
     }
 
     /**
-     * Emulatable unless it calls code that does not exist in the plugin runtime. A `@Composable`
-     * function follows the same rule in principle (compatibility.md §5.2), but the materializer
-     * cannot build widget polyfills yet, so a widget still anchors the floor: a plugin must not
-     * be told it runs on a host that could never receive the widget.
+     * Emulatable unless it calls code absent from the guest runtime. Composables use the
+     * same rule and shared state/effect rewrites; native primitives remain floor anchors.
      */
     private fun emulatableOf(fn: IrSimpleFunction, nativeRefs: List<String>): Boolean =
-        nativeRefs.isEmpty() && !fn.hasAnnotation(COMPOSABLE_ANNOTATION)
+        nativeRefs.isEmpty()
 
     /** The property's value type FQN (e.g. `kotlin.Int`), for the runtime-local exemption. */
     private fun propertyValueType(p: IrProperty): String? {
@@ -389,6 +387,7 @@ object RdmaSymbolIndexer {
                             emulatable = emulatableOf(decl, refs), nativeRefs = refs,
                             signature = signatureOf(decl.parameters.filter { it.kind == IrParameterKind.Regular }, text),
                             suspend = decl.isSuspend,
+                    composable = decl.hasAnnotation(COMPOSABLE_ANNOTATION),
                         ))
                         irToNode[decl] = fqn
                         return
@@ -406,6 +405,7 @@ object RdmaSymbolIndexer {
                     deprecated = decl.hasAnnotation(DEPRECATED_ANNOTATION),
                     signature = functionSignatureOf(decl, text),
                     suspend = decl.isSuspend,
+                    composable = decl.hasAnnotation(COMPOSABLE_ANNOTATION),
                     returnType = if (isRdma) resultType(decl.returnType) else null,
                     hotfixBlocker = if (memberOfClass) null else hotfixBlockerOf(decl, isRdma),
                 )
@@ -532,7 +532,7 @@ object RdmaSymbolIndexer {
     // The materializer emits standalone Kotlin stubs in the original package. Collect the
     // signatures of dependencies as well: the source of a cross-module function is unavailable.
     private fun recordBridgeFunction(fn: IrSimpleFunction, functions: MutableMap<String, RdmaPolyfillCallable>) {
-        if (!fn.hasAnnotation(RDMA_ANNOTATION) || fn.hasAnnotation(COMPOSABLE_ANNOTATION)) return
+        if (!fn.hasAnnotation(RDMA_ANNOTATION)) return
         val fqn = fn.fqNameWhenAvailable ?: return
         if (fqn.parent() != fn.getPackageFragment().packageFqName || fqn.asString() in functions) return
         val type = fn.returnType
@@ -542,7 +542,7 @@ object RdmaSymbolIndexer {
                 scalar + if (type.isNullable()) "?" else ""
             else -> "dynamic"
         }
-        functions[fqn.asString()] = RdmaPolyfillCallable(fqn.asString(), signatureOf(functionParameters(fn), null), result, fn.isSuspend)
+        functions[fqn.asString()] = RdmaPolyfillCallable(fqn.asString(), signatureOf(functionParameters(fn), null), result, fn.isSuspend, RdmaFunctionExtractor.describe(fn, (fn.parent as? IrFile)?.let(::readSource)))
     }
 
     private fun collectUses(

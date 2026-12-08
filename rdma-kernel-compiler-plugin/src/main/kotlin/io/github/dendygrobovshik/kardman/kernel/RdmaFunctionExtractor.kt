@@ -70,15 +70,21 @@ object RdmaFunctionExtractor {
                     .filter { it.kind == IrParameterKind.Regular }
                     .filter { !it.name.asString().startsWith("$") }
                     .mapIndexed { i, p -> toParameterInfo(p, sourceText, defaultsByIndex[i], nullableByIndex[i]) }
-                val returnType = if (composable) {
-                    RdmaTypeRef(RdmaType.UnitType)
-                } else {
-                    RdmaTypeParser.toRdmaTypeRef(fn.returnType)
-                }
+                val returnType = RdmaTypeParser.toRdmaTypeRef(fn.returnType)
                 result += RdmaFunctionInfo(fn.name.asString(), qualifiedName, facadeClass, composable, parameters, returnType, suspend = fn.isSuspend)
             }
         }
         return result
+    }
+
+    fun describe(fn: IrSimpleFunction, sourceText: String? = null): RdmaFunctionInfo {
+        val fqn = requireNotNull(fn.fqNameWhenAvailable).asString()
+        val defaults = RdmaDefaultSupport.defaultValuesFromFunctionSource(sourceText.orEmpty(), fn.startOffset, fn.endOffset)
+        val nullable = RdmaDefaultSupport.declaredNullableFromFunctionSource(sourceText.orEmpty(), fn.startOffset, fn.endOffset)
+        val params = fn.parameters.filter { it.kind == IrParameterKind.Regular && !it.name.asString().startsWith("$") }
+            .mapIndexed { i, p -> toParameterInfo(p, sourceText, defaults[i], nullable[i]) }
+        return RdmaFunctionInfo(fn.name.asString(), fqn, "", fn.hasAnnotation(COMPOSABLE_ANNOTATION), params,
+            RdmaTypeParser.toRdmaTypeRef(fn.returnType), suspend = fn.isSuspend)
     }
 
     private fun readSource(file: IrFile): String? {

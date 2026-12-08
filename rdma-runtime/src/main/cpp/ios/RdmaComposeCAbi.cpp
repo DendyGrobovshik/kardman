@@ -15,6 +15,7 @@
  */
 #include "RdmaClassObjects.h"
 #include "RdmaAsyncCalls.h"
+#include "RdmaComposable.h"
 #include "RdmaSignature.h"
 #include "RdmaComposeCAbi.h"
 #include "RdmaComposerProxy.h"
@@ -813,6 +814,7 @@ void invokeScopeBlock(jsi::Runtime& rt, int64_t blockId, int32_t changed) {
     bool prevInComposition = g_inComposition;
     g_inComposition = true;
     jsi::Object proxy = makeComposerProxy(rt);
+    RdmaComposerProxyScope proxyScope(proxy);
     try {
         block->call(rt, proxy, changed);
     } catch (...) {
@@ -828,6 +830,7 @@ void invokeScopeBlock1(jsi::Runtime& rt, int64_t blockId, int32_t changed, int32
     bool prevInComposition = g_inComposition;
     g_inComposition = true;
     jsi::Object proxy = makeComposerProxy(rt);
+    RdmaComposerProxyScope proxyScope(proxy);
     try {
         block->call(rt, jsi::Value((double)p1), proxy, changed);
     } catch (...) {
@@ -936,6 +939,25 @@ static std::vector<std::string> splitSlotDescs(const std::string& s) {
 // Runs a hotfix JS implementation with kernel arguments (marshalled by the callable's
 // parameter descriptors). CONSUMES `argsHandle`; returns a NEW handle to the
 // kernel-typed result (null for Unit/null). Throws jsi::JSError.
+static jsi::Value rdmaWrapNativeContentCAbi(jsi::Runtime&, void*, const std::string&);
+static jsi::Value rdmaComposableArgumentCAbi(jsi::Runtime& rt, void* handle, const std::string& desc) {
+    if (desc == "@callbacks") {
+        if (!handle) return jsi::Value::null();
+        using Owned = std::unique_ptr<void, decltype(&rdma_disposeStableRef)>;
+        Owned list(handle, rdma_disposeStableRef);
+        auto size = rdma_listSize(handle);
+        jsi::Array array(rt, size);
+        for (int32_t i = 0; i < size; ++i) array.setValueAtIndex(rt, i, rdmaWrapNativeFunctionCAbi(rt, rdma_listGet(handle, i), "", "kotlin.Unit"));
+        return rt.global().getPropertyAsObject(rt, "RDMA").getPropertyAsFunction(rt, "composableListFromArray").call(rt, array);
+    }
+    if (desc.rfind("@content|", 0) == 0) return rdmaWrapNativeContentCAbi(rt, handle, desc.substr(9));
+    if (desc.rfind("@function|", 0) == 0) {
+        auto separator = desc.find('|', 10);
+        return rdmaWrapNativeFunctionCAbi(rt, handle, rdmaCallbackParams(desc.substr(10, separator - 10)), desc.substr(separator + 1));
+    }
+    return rdmaWrapTypedHandleCAbi(rt, handle, desc);
+}
+
 static void* callJsTypedCAbi(jsi::Runtime& rt, const std::shared_ptr<jsi::Function>& fn, void* argsHandle,
                              const std::string& paramDescs, const std::string& resultDesc);
 
@@ -950,6 +972,35 @@ static void* runSlotCAbi(jsi::Runtime& rt, int64_t blockId, void* argsHandle,
 static void* callJsTypedCAbi(jsi::Runtime& rt, const std::shared_ptr<jsi::Function>& fn, void* argsHandle,
                              const std::string& paramDescs, const std::string& resultDesc) {
     std::vector<jsi::Value> jsArgs;
+    if (rdmaIsComposable(paramDescs)) {
+        using Owned = std::unique_ptr<void, decltype(&rdma_disposeStableRef)>;
+        Owned args(argsHandle, rdma_disposeStableRef);
+        Owned values(rdma_arrayGet(argsHandle, 0), rdma_disposeStableRef);
+        Owned masks(rdma_arrayGet(argsHandle, 2), rdma_disposeStableRef);
+        auto descs = splitSlotDescs(paramDescs.substr(12));
+        int32_t n = rdma_arraySize(values.get());
+        jsi::Array array(rt, n);
+        for (int32_t i = 0; i < n; ++i) {
+            bool omitted = false;
+            if (i / 32 < rdma_arraySize(masks.get())) {
+                Owned mask(rdma_arrayGet(masks.get(), i / 32), rdma_disposeStableRef);
+                auto bits = static_cast<uint32_t>(rdma_valueAsInt(mask.get()));
+                omitted = (bits & (uint32_t(1) << (i % 32))) != 0;
+            }
+            array.setValueAtIndex(rt, i, omitted ? jsi::Value::undefined() : rdmaComposableArgumentCAbi(rt, rdma_arrayGet(values.get(), i), descs.at(i)));
+        }
+        if (!fn) throw jsi::JSError(rt, "Composable implementation is no longer registered");
+        bool composing = g_inComposition;
+        g_inComposition = true;
+        jsi::Value result;
+        auto proxy = makeComposerProxy(rt);
+        RdmaComposerProxyScope proxyScope(proxy);
+        try { result = fn->call(rt, array, proxy); }
+        catch (...) { g_inComposition = composing; throw; }
+        g_inComposition = composing;
+        if (resultDesc.empty() || resultDesc == "kotlin.Unit") return nullptr;
+        return jsiToHandle(rt, result, resultDesc);
+    }
     if (argsHandle) {
         std::vector<std::string> descs = splitSlotDescs(paramDescs);
         int32_t n = rdma_arraySize(argsHandle);
@@ -1021,6 +1072,27 @@ jsi::Value rdmaWrapNativeFunctionCAbi(jsi::Runtime& rt, void* handle, const std:
         });
 }
 
+static jsi::Value rdmaWrapNativeContentCAbi(jsi::Runtime& rt, void* handle, const std::string& parameters) {
+    if (!handle) return jsi::Value::null();
+    auto holder = std::make_shared<KotlinLambdaHolder>(handle);
+    auto descs = rdmaContentDescs(parameters);
+    if (descs.size() > 1) throw jsi::JSError(rt, "Native composable content supports zero or one argument");
+    return jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "nativeContent"), descs.size() + 2,
+        [holder, descs](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+            std::vector<void*> values(descs.size());
+            for (size_t i = 0; i < descs.size(); ++i) values[i] = jsiToHandle(r, i < count ? jsi::Value(r, args[i]) : jsi::Value::undefined(), descs[i]);
+            auto result = rdmaCallUi([holder, values]() mutable {
+                using Invoke = void (*)(void*, int32_t, void**);
+                static auto invoke = reinterpret_cast<Invoke>(rdma_lookupFunction("rdma_invokeComposableFunction"));
+                if (!invoke) return RdmaResult::fromError(RdmaExceptionInfo{"Error", "Missing native composable invocation bridge", "", nullptr});
+                invoke(holder->handle, static_cast<int32_t>(values.size()), values.data());
+                RdmaResult error;
+                return captureCAbiError(error) ? error : RdmaResult::undefined();
+            });
+            return rdmaResultToJsiCAbi(r, result);
+        });
+}
+
 // ------------------------------------------- global uncaught handler (H2)
 
 // Thread-local buffers backing the C strings passed to the Kotlin dispatcher; they
@@ -1069,6 +1141,11 @@ void installRdmaComposeBridge(jsi::Runtime& rt, HostContext ctx) {
             return jsi::Value::undefined();
         });
     rdma.setProperty(rt, "setComposerEmpty", std::move(setEmptyFn));
+    rdmaInstallComposableEntries(rt, rdma, [](jsi::Runtime& r) {
+        if (!g_inComposition) throw jsi::JSError(r, "No active native composition");
+        if (rdmaActiveComposerProxy) return jsi::Value(r, *rdmaActiveComposerProxy).asObject(r);
+        return makeComposerProxy(r);
+    });
 
     auto mutableStateOfFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forAscii(rt, "mutableStateOf"), 2,

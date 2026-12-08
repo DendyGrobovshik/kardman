@@ -72,24 +72,27 @@ import org.jetbrains.kotlin.name.FqName
  *  - records the kernel symbols the plugin uses (`plugin.json`),
  *  - rejects constructs that cannot work across the boundary.
  */
-class RdmaPluginAdditionalCheckersExtension(session: FirSession) : FirAdditionalCheckersExtension(session) {
+class RdmaPluginAdditionalCheckersExtension(session: FirSession, composeOnly: Boolean = false) : FirAdditionalCheckersExtension(session) {
 
     override val declarationCheckers: DeclarationCheckers = object : DeclarationCheckers() {
         override val fileCheckers = setOf(RdmaPluginFileChecker, RdmaPluginComposeImportChecker)
-        override val regularClassCheckers = setOf(RdmaPluginRegularClassChecker)
-        override val basicDeclarationCheckers = setOf(RdmaPluginRdmaAnnotationChecker)
+        override val regularClassCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginRegularClassChecker)
+        override val basicDeclarationCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginRdmaAnnotationChecker)
     }
 
     override val expressionCheckers: ExpressionCheckers = object : ExpressionCheckers() {
-        override val functionCallCheckers = setOf(
+        override val functionCallCheckers = if (composeOnly) setOf(
+            RdmaPluginComposeEntryCallChecker, RdmaPluginComposeCallChecker,
+            RdmaPluginEnumFunctionChecker, RdmaPluginReifiedKernelTypeChecker,
+        ) else setOf(
             RdmaPluginFunctionCallChecker,
             RdmaPluginComposeEntryCallChecker,
             RdmaPluginComposeCallChecker,
             RdmaPluginEnumFunctionChecker,
             RdmaPluginReifiedKernelTypeChecker,
         )
-        override val propertyAccessExpressionCheckers = setOf(RdmaPluginPropertyAccessChecker)
-        override val variableAssignmentCheckers = setOf(RdmaPluginVariableAssignmentChecker)
+        override val propertyAccessExpressionCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginPropertyAccessChecker)
+        override val variableAssignmentCheckers = if (composeOnly) emptySet() else setOf(RdmaPluginVariableAssignmentChecker)
         override val typeOperatorCallCheckers = setOf(RdmaPluginTypeOperatorChecker)
         override val whenExpressionCheckers = setOf(RdmaPluginEnumWhenChecker)
     }
@@ -136,6 +139,7 @@ object RdmaPluginFileChecker : FirDeclarationChecker<FirFile>(MppCheckerKind.Com
     override fun check(declaration: FirFile) {
         val sourceFile = declaration.sourceFile ?: return
         val path = sourceFile.path ?: return
+        if (RdmaPluginTransformState.isGeneratedSource(path)) return
         val text = sourceFile.getContentsAsStream().reader().readText()
         RdmaPluginTransformState.registerText(path, text)
 
@@ -250,6 +254,7 @@ object RdmaPluginFunctionCallChecker : FirExpressionChecker<FirFunctionCall>(Mpp
 object RdmaPluginComposeEntryCallChecker : FirExpressionChecker<FirFunctionCall>(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(expression: FirFunctionCall) {
+        if (RdmaPluginTransformState.isGeneratedSource(context.containingFile?.path)) return
         val symbol = expression.calleeReference.toResolvedSymbol<FirNamedFunctionSymbol>() ?: return
         val callableId = symbol.callableId
         callableId.classId?.asSingleFqName()?.asString()?.let { owner ->
@@ -416,6 +421,7 @@ object RdmaPluginVariableAssignmentChecker : FirExpressionChecker<FirVariableAss
 object RdmaPluginEnumFunctionChecker : FirExpressionChecker<FirFunctionCall>(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(expression: FirFunctionCall) {
+        if (RdmaPluginTransformState.isGeneratedSource(context.containingFile?.path)) return
         val symbol = expression.calleeReference.toResolvedSymbol<FirNamedFunctionSymbol>() ?: return
         val enumFqn = symbol.callableId.classId?.asSingleFqName()?.asString() ?: return
         if (!RdmaPluginTransformState.isEnumQualifiedName(enumFqn)) return
@@ -438,6 +444,7 @@ private const val IS_AS_MESSAGE =
 object RdmaPluginTypeOperatorChecker : FirExpressionChecker<FirTypeOperatorCall>(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(expression: FirTypeOperatorCall) {
+        if (RdmaPluginTransformState.isGeneratedSource(context.containingFile?.path)) return
         if (expression.operation !in FirOperation.TYPES) return
         val fqn = fqnOf(expression.conversionTypeRef.coneType) ?: return
         if (!isKernelType(fqn)) return
@@ -450,6 +457,7 @@ object RdmaPluginTypeOperatorChecker : FirExpressionChecker<FirTypeOperatorCall>
 object RdmaPluginReifiedKernelTypeChecker : FirExpressionChecker<FirFunctionCall>(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(expression: FirFunctionCall) {
+        if (RdmaPluginTransformState.isGeneratedSource(context.containingFile?.path)) return
         val symbol = expression.calleeReference.toResolvedSymbol<FirNamedFunctionSymbol>() ?: return
         val typeParams = symbol.typeParameterSymbols
         if (typeParams.none { it.isReified }) return
@@ -476,6 +484,7 @@ object RdmaPluginReifiedKernelTypeChecker : FirExpressionChecker<FirFunctionCall
 object RdmaPluginEnumWhenChecker : FirExpressionChecker<FirWhenExpression>(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(expression: FirWhenExpression) {
+        if (RdmaPluginTransformState.isGeneratedSource(context.containingFile?.path)) return
         val subject = expression.subjectVariable ?: return
         val enumFqn = fqnOf(subject.returnTypeRef.coneType) ?: return
         if (!RdmaPluginTransformState.isEnumQualifiedName(enumFqn)) return

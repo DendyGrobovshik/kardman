@@ -18,6 +18,7 @@ plugins {
 }
 
 val polyfillTestStdlib by configurations.creating
+val composeTestCompiler by configurations.creating
 
 dependencies {
     implementation(project(":rdma-kernel-compiler-plugin"))
@@ -26,11 +27,16 @@ dependencies {
     testImplementation(libs.kotlin.test)
     testImplementation(libs.kotlin.testJunit)
     testImplementation(libs.junit)
+    testImplementation(project(":rdma-plugin-compiler-plugin"))
+    testImplementation(libs.compose.runtime)
+    composeTestCompiler("org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:${libs.versions.kotlin.get()}")
     polyfillTestStdlib("org.jetbrains.kotlin:kotlin-stdlib-js:${libs.versions.kotlin.get()}@klib")
 }
 
 tasks.test {
-    dependsOn(":shared-runtime:exportPolyfillLibraries")
+    dependsOn(":shared-runtime:exportPolyfillLibraries", ":rdma-plugin-compiler-plugin:jar")
+    inputs.files(composeTestCompiler)
+    systemProperty("rdma.test.composeCompiler", composeTestCompiler.files.single { it.name.startsWith("kotlin-compose-compiler-plugin-embeddable") }.absolutePath)
     val polyfillLibraries = rootProject.layout.projectDirectory.file("shared-runtime/build/rdma/polyfill-libraries.json")
     inputs.file(polyfillLibraries)
     systemProperty("rdma.test.jsLibraries", polyfillLibraries.asFile.absolutePath)

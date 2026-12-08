@@ -124,6 +124,9 @@ internal fun rdmaSlotInvoke(cell: RdmaSlotCell, args: Array<Any?>): Any? =
 
 internal fun rdmaSlotHandled(result: Any?): Boolean = result !== RdmaSlotFallthrough
 
+internal fun rdmaComposableSlotInvoke(cell: RdmaSlotCell, args: Array<Any?>, composer: Any?, defaults: Array<Any?>): Any? =
+    rdmaSlotInvoke(cell, arrayOf(args, composer, defaults))
+
 internal suspend fun <T> rdmaSlotInvokeSuspend(cell: RdmaSlotCell, args: Array<Any?>): T =
     rdmaSuspendAwait(cell.blockId, args, cell.paramDescs, cell.resultDesc) as T
 

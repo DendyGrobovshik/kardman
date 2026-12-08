@@ -24,6 +24,7 @@ import org.jetbrains.kotlin.ir.builders.irAs
 import org.jetbrains.kotlin.ir.builders.irBlockBody
 import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.builders.irGet
+import org.jetbrains.kotlin.ir.builders.irReturn
 import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
@@ -181,7 +182,8 @@ class CAbiWidgetIrGenerator(
         }
 
         stub.body = builder.irBlockBody {
-            +call
+            if (stub.returnType == pluginContext.irBuiltIns.unitType) +call
+            else +irReturn(resultHandle(builder, call))
         }
     }
 
@@ -209,8 +211,14 @@ class CAbiWidgetIrGenerator(
         }
 
         impl.body = builder.irBlockBody {
-            +call
+            if (impl.returnType == pluginContext.irBuiltIns.unitType) +call
+            else +irReturn(resultHandle(builder, call))
         }
+    }
+
+    private fun resultHandle(builder: DeclarationIrBuilder, value: IrExpression): IrExpression {
+        val wrap = pluginContext.referenceFunctions(CallableId(FqName("io.github.dendygrobovshik.kardman.runtime"), Name.identifier("rdmaWidgetResult"))).single()
+        return builder.irCall(wrap).apply { arguments[0] = value }
     }
 
     private fun marshal(

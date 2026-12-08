@@ -16,6 +16,7 @@
 package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaAnalysis
+import io.github.dendygrobovshik.kardman.types.RdmaManifest
 
 /**
  * Merges the kernel analyses of one module from several platforms (android, ios) into the
@@ -43,10 +44,20 @@ object RdmaAnalysisMerge {
             require(results.size <= 1) {
                 "${base.fqn}: platform analyses disagree on the return type: ${results.joinToString { it ?: "<missing>" }}"
             }
+            val apiVariants = variants.filter { it.isRdma && it.kind == base.kind && it.signature != null }
+            require(apiVariants.map { it.signature!!.map { p -> p.toSignatureEntry() } }.distinct().size <= 1) {
+                "${base.fqn}: platform analyses disagree on the parameter signature"
+            }
+            require(apiVariants.map { it.suspend to it.composable }.distinct().size <= 1) {
+                "${base.fqn}: platform analyses disagree on suspend/composable ABI"
+            }
+            val portable = variants.filter { it.kind == base.kind && it.isRdma == base.isRdma }.map { it.hash }.distinct().size <= 1
             if (variants.size == 1) base
             else base.copy(
                 hash = RdmaContentHasher.sha256(variants.joinToString("|") { it.hash }),
-                emulatable = variants.all { it.emulatable },
+                emulatable = variants.all { it.emulatable } && portable,
+                emulationBlocker = variants.firstNotNullOfOrNull { it.emulationBlocker }
+                    ?: if (portable) null else "platform-specific source bodies require one portable manual polyfill",
                 classPolyfill = (variants.firstOrNull { it.classPolyfill?.blocker != null }?.classPolyfill ?: base.classPolyfill)?.let { shape ->
                     shape.copy(api = shape.api?.copy(nativeReplacement = variants.all { it.classPolyfill?.api?.nativeReplacement == true }))
                 },
@@ -60,11 +71,17 @@ object RdmaAnalysisMerge {
             polyfills = analyses.flatMap { it.polyfills }.groupBy { it.target }.values.map { variants ->
                 val base = variants.first()
                 base.copy(implementation = base.implementation?.copy(
-                    emulatable = variants.all { it.implementation?.emulatable == true },
+                    emulatable = variants.all { it.implementation?.emulatable == true } && variants.map { it.implementation?.hash }.distinct().size <= 1,
+                    emulationBlocker = if (variants.map { it.implementation?.hash }.distinct().size <= 1) null else "manual polyfill bodies differ between platforms",
                     nativeRefs = variants.flatMap { it.implementation?.nativeRefs.orEmpty() }.distinct().sorted(),
                 ))
             },
             bridgeFunctions = analyses.flatMap { it.bridgeFunctions }.distinctBy { it.fqn },
+            bridgeApi = analyses.mapNotNull { it.bridgeApi }.takeIf { it.isNotEmpty() }?.let { apis -> RdmaManifest(
+                apis.flatMap { it.classes }.distinctBy { it.qualifiedName },
+                apis.flatMap { it.functions }.distinctBy { it.qualifiedName },
+                apis.flatMap { it.enums }.distinctBy { it.qualifiedName },
+            ) },
         )
     }
 }

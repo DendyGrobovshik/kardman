@@ -70,4 +70,6 @@ data class ReleasePlan(
     val analysisHash: String = "",
     val rSymbols: List<String> = emptyList(),
     val rDependencies: List<String> = emptyList(),
+    /** API whose F cannot be delivered below this host threshold. */
+    val availabilityFloors: Map<String, Int> = emptyMap(),
 )

@@ -112,3 +112,5 @@ jobject rdmaTempJniCollection(JNIEnv* env, jsi::Runtime& rt, JavaVM* jvm, const 
 
 } // namespace rdma
 } // namespace facebook
+
+namespace facebook::rdma { jsi::Value rdmaWrapNativeCallbackList(jsi::Runtime&, JavaVM*, jobject); }

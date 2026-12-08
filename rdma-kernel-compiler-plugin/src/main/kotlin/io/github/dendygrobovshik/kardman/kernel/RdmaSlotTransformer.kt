@@ -67,8 +67,8 @@ import org.jetbrains.kotlin.name.Name
  * ```
  *
  * Not hotfixed, the cost is a static load, a volatile load and a predictable branch.
- * Not slotted (yet): `@Composable` widgets and functions with a
- * function-typed parameter or result (slot descriptors do not represent function values yet).
+ * Composables use normalized arguments, defaults and the active Composer proxy.
+ * Not slotted: ordinary function-typed parameters and any function-typed result.
  */
 class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPackage: String) {
     private val pkg = FqName(kernelPackage)
@@ -90,14 +90,13 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
             for (fn in file.declarations.filterIsInstance<IrSimpleFunction>()) {
                 if (!fn.hasAnnotation(RDMA_ANNOTATION)) continue
                 val info = eligible[fn.fqNameWhenAvailable?.asString() ?: continue] ?: continue
-                inject(file, fn, info, cell, if (info.suspend) requireNotNull(topLevel("rdmaSlotInvokeSuspend")) else invoke, handled, index++)
+                inject(file, fn, info, cell, when { info.composable -> requireNotNull(topLevel("rdmaComposableSlotInvoke")); info.suspend -> requireNotNull(topLevel("rdmaSlotInvokeSuspend")); else -> invoke }, handled, index++)
             }
         }
     }
 
     private fun isSlottable(info: RdmaFunctionInfo): Boolean =
-        !info.composable &&
-            info.parameters.none { hasFunction(it.type) } && !hasFunction(info.returnType)
+        (info.composable || info.parameters.none { hasFunction(it.type) }) && !hasFunction(info.returnType)
 
     private fun hasFunction(t: RdmaTypeRef): Boolean = when (val ty = t.type) {
         is RdmaType.FunctionType -> true
@@ -118,7 +117,7 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
         val body = function.body as? IrBlockBody ?: return
         val ctor = cell.owner.primaryConstructor ?: return
         val blockIdProp = cell.owner.properties.firstOrNull { it.name.asString() == "blockId" } ?: return
-        val params = function.parameters
+        val params = if (info.composable) function.parameters.filterNot { it.name.asString().startsWith("$") } else function.parameters
         if (params.size != info.parameters.size) return // receivers or synthetic params: not a plain top-level call
 
         val builder = DeclarationIrBuilder(pluginContext, function.symbol)
@@ -135,7 +134,7 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
                 f.endOffset,
                 builder.irCallConstructor(ctor.symbol, emptyList()).apply {
                     arguments[0] = builder.irString(info.qualifiedName)
-                    arguments[1] = builder.irString(RdmaCallbackDescs.joined(info.parameters.map { it.type }))
+                    arguments[1] = builder.irString(if (info.composable) RdmaComposablePolyfills.descriptor(info) else RdmaCallbackDescs.joined(info.parameters.map { it.type }))
                     arguments[2] = builder.irString(RdmaCallbackDescs.of(info.returnType))
                 },
             )
@@ -174,6 +173,13 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
                         irCall(invokeFn).apply {
                             arguments[0] = readCell()
                             arguments[1] = args
+                            if (info.composable) {
+                                arguments[2] = irGet(function.parameters.single { it.name.asString() == "\$composer" })
+                                arguments[3] = irCall(pluginContext.irBuiltIns.arrayOf).apply {
+                                    typeArguments[0] = anyN
+                                    arguments[0] = irVararg(anyN, function.parameters.filter { it.name.asString().startsWith("\$default") }.map { irGet(it) })
+                                }
+                            }
                         },
                         nameHint = "rdmaSlotResult",
                     )

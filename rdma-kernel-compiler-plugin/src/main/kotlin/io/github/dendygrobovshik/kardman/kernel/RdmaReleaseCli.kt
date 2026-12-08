@@ -153,10 +153,11 @@ object RdmaReleaseCli {
             val old = RdmaChangelog.lastKnown(changelog, module, RdmaChangelog.latestVersion(changelog))
             for (declaration in analysis.declarations.filter { it.fqn in head && changes.none { change -> change.fqn == it.fqn } }) {
                 val suspendSlot = declaration.isRdma && declaration.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION && declaration.suspend && declaration.hotfixBlocker == null
+                val composableSlot = declaration.isRdma && declaration.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION && declaration.composable && declaration.hotfixBlocker == null
                 val classBridge = declaration.classPolyfill?.api?.nativeReplacement == true
-                if (old[declaration.fqn]?.nativeSuspendSlot != suspendSlot || old[declaration.fqn]?.nativeClassReplacement != classBridge) {
+                if (old[declaration.fqn]?.nativeSuspendSlot != suspendSlot || old[declaration.fqn]?.nativeClassReplacement != classBridge || old[declaration.fqn]?.nativeComposableSlot != composableSlot) {
                     changes += ChangelogChange(declaration.fqn, ChangelogChangeKind.MODIFY, declaration.hash,
-                        declaration.deprecated, declaration.isRdma, declaration.kind, classBridge, suspendSlot)
+                        declaration.deprecated, declaration.isRdma, declaration.kind, classBridge, suspendSlot, composableSlot)
                 }
             }
         }
@@ -192,13 +193,16 @@ object RdmaReleaseCli {
         data class NativeState(
             val symbols: Map<String, String>, val suspendBridge: Boolean,
             val suspendSlots: Set<String>, val classBridges: Set<String>,
+            val composableBridge: Boolean, val composableSlots: Set<String>,
         )
         val byState = hosts.groupBy { host ->
             val symbols = RdmaChangelog.lastKnown(pending, module, host)
             NativeState(RdmaChangelog.manifest(pending, module, host),
                 pending.entries.lastOrNull { it.type == ReleaseType.STATIC && it.version <= host }?.nativeSuspendBridge == true,
                 symbols.filterValues { it.nativeSuspendSlot }.keys,
-                symbols.filterValues { it.nativeClassReplacement }.keys)
+                symbols.filterValues { it.nativeClassReplacement }.keys,
+                pending.entries.lastOrNull { it.type == ReleaseType.STATIC && it.version <= host }?.nativeComposableBridge == true,
+                symbols.filterValues { it.nativeComposableSlot }.keys)
         }
         data class Group(val hosts: List<Int>, val dirty: RdmaDirtySet, val result: PolyfillResult, val problems: List<String>)
         val publishedForward = RdmaPolyfillIndex.read(versionsDir).f[module].orEmpty()
@@ -211,6 +215,7 @@ object RdmaReleaseCli {
             val groupProblems = hotfixErrors(analysis, dirty, result) +
                 nativeClassBridgeErrors(pending, analysis, dirty, result, groupHosts) +
                 nativeSuspendBridgeErrors(pending, analysis, dirty, result, groupHosts) +
+                nativeComposableBridgeErrors(pending, analysis, dirty, result, groupHosts) +
                 nonEmulatableErrors(analysis, result) +
                 RdmaStateSplit.detect(analysis, dirty, result).map { it.message() }
             Group(groupHosts, dirty, result, groupProblems)
@@ -231,6 +236,14 @@ object RdmaReleaseCli {
         if (problems.isNotEmpty()) {
             reject(problems.distinct(), groups.flatMap { it.result.entries }.toSet())
         }
+        // A static release may retain the old native implementation on unsupported hosts.
+        // A newly compiled plugin must not be promised the undelivered API there.
+        val availabilityFloors = mutableMapOf<String, Int>()
+        if (static) for (group in groups.filter { it.problems.isNotEmpty() }) {
+            val lastUnavailable = group.hosts.max()
+            val minimum = hosts.filter { it > lastUnavailable }.minOrNull() ?: pending.h
+            for (symbol in group.result.entries) availabilityFloors[symbol] = maxOf(availabilityFloors[symbol] ?: 0, minimum)
+        }
         if (dryRun) {
             println(
                 "Dry run: no problems. The release would record ${changes.size} change(s)" +
@@ -245,7 +258,7 @@ object RdmaReleaseCli {
         val fPlans = deliverable.map { g ->
             val nativeState = byState.entries.first { it.value == g.hosts }.key
             val state = RdmaContentHasher.sha256(listOf(nativeState.symbols.toSortedMap(), nativeState.suspendBridge,
-                nativeState.suspendSlots.sorted(), nativeState.classBridges.sorted()).joinToString("\u0000")).take(16)
+                nativeState.suspendSlots.sorted(), nativeState.classBridges.sorted(), nativeState.composableBridge, nativeState.composableSlots.sorted()).joinToString("\u0000")).take(16)
             val dir = File(workDir, "F/$state").apply { mkdirs() }
             val files = if (g.result.isEmpty) RdmaPolyfillMaterializer.resetForward(module)
                 else RdmaPolyfillMaterializer.materialize(analysis, g.result)
@@ -260,7 +273,7 @@ object RdmaReleaseCli {
             }
         }
         if (changes.isNotEmpty()) {
-            gate(pending, analysis, hostVersions, hotfix = false, RdmaReleaseGates.minHostOf(RdmaFloor.compute(changelog, analysis)), oldestActiveKernel)
+            gate(pending, analysis, hostVersions, hotfix = false, RdmaReleaseGates.minHostOf(RdmaFloor.compute(changelog, analysis)), oldestActiveKernel, availabilityFloors)
         }
         val plan = ReleasePlan(
             module = module,
@@ -273,6 +286,7 @@ object RdmaReleaseCli {
             f = fPlans,
             rSymbols = reverse.symbols.sorted(),
             rDependencies = reverse.dependencies.sorted(),
+            availabilityFloors = availabilityFloors,
             rDir = rDir.takeIf { d -> d.listFiles { f -> f.extension == "kt" }?.isNotEmpty() == true }?.path,
         )
         File(workDir, "plan.json").writeText(prettyJson.encodeToString(ReleasePlan.serializer(), plan))
@@ -324,7 +338,7 @@ object RdmaReleaseCli {
         val changelogFile = File(versionsDir, "changelog.json")
         RdmaChangelog.write(changelogFile, plan.changelog)
         if (plan.command == "static-release") RdmaBaseline.write(analysis, versionsDir)
-        writeSnapshots(plan.changelog, analysis, versionsDir)
+        writeSnapshots(plan.changelog, analysis, versionsDir, plan.availabilityFloors)
         println("Committed ${plan.command} of '${plan.module}': v${plan.version} (H=${plan.changelog.h}). Wrote ${changelogFile.path}")
     }
 
@@ -509,8 +523,8 @@ object RdmaReleaseCli {
     }
 
     /** Runs the hotfix gate and prints the coverage warning; aborts the release on a gate failure. */
-    private fun gate(updated: Changelog, analysis: RdmaAnalysis, hostVersions: List<Int>, hotfix: Boolean, minHostBefore: Int, oldestActiveKernel: Int? = null) {
-        val floorAfter = RdmaFloor.compute(updated, analysis)
+    private fun gate(updated: Changelog, analysis: RdmaAnalysis, hostVersions: List<Int>, hotfix: Boolean, minHostBefore: Int, oldestActiveKernel: Int? = null, availabilityFloors: Map<String, Int> = emptyMap()) {
+        val floorAfter = RdmaFloor.compute(updated, analysis, availabilityFloors)
         val minHostAfter = RdmaReleaseGates.minHostOf(floorAfter)
         if (hotfix) {
             val errors = RdmaReleaseGates.checkHotfix(hotfix = true, minHostBefore, minHostAfter)
@@ -529,8 +543,8 @@ object RdmaReleaseCli {
         }
     }
 
-    private fun writeSnapshots(changelog: Changelog, analysis: RdmaAnalysis, versionsDir: File) {
-        val floors = RdmaFloor.compute(changelog, analysis)
+    private fun writeSnapshots(changelog: Changelog, analysis: RdmaAnalysis, versionsDir: File, availabilityFloors: Map<String, Int> = emptyMap()) {
+        val floors = RdmaFloor.compute(changelog, analysis, availabilityFloors)
         val floorLines = floors.entries
             .filter { it.value > 0 }
             .sortedBy { it.key }
@@ -597,6 +611,19 @@ object RdmaReleaseCli {
         }
     }
 
+    private fun nativeComposableBridgeErrors(
+        changelog: Changelog, analysis: RdmaAnalysis, dirty: RdmaDirtySet,
+        result: PolyfillResult, hosts: List<Int>,
+    ): List<String> = analysis.declarations.filter { it.composable && it.fqn in result.entries }.mapNotNull { declaration ->
+        val missing = hosts.filter { host ->
+            val runtime = changelog.entries.lastOrNull { it.type == ReleaseType.STATIC && it.version <= host }?.nativeComposableBridge == true
+            val slot = declaration.fqn in dirty.added ||
+                RdmaChangelog.lastKnown(changelog, analysis.moduleId, host)[declaration.fqn]?.nativeComposableSlot == true
+            !runtime || !slot
+        }
+        if (missing.isEmpty()) null else "${declaration.fqn}: native Compose bridge is absent on hosts ${missing.joinToString()}"
+    }
+
     /** Current JS eligibility cannot supply a constructor bridge missing from an older host. */
     private fun nativeClassBridgeErrors(
         changelog: Changelog, analysis: RdmaAnalysis, dirty: RdmaDirtySet,
@@ -640,6 +667,7 @@ object RdmaReleaseCli {
                     classEntry && decl.classPolyfill == null -> "missing class ABI in the analysis; rebuild the kernel manifest"
                     decl.emulatable || decl.fqn in manual -> return@mapNotNull null
                     classBlocker != null -> classBlocker
+                    decl.emulationBlocker != null -> decl.emulationBlocker
                     decl.nativeRefs.isNotEmpty() -> "it calls ${decl.nativeRefs.joinToString()}, which does not exist in the plugin runtime"
                     else -> "widget polyfills are not supported yet"
                 }

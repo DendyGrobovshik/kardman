@@ -109,3 +109,21 @@ fun rdma_invokeFunction(handle: COpaquePointer?, argc: Int, argv: CPointer<COpaq
         }
         result?.let { StableRef.create(it).asCPointer() }
     }
+
+/** Consumes value handles and invokes lowered native composable content on the UI thread. */
+fun rdma_invokeComposableFunction(handle: COpaquePointer?, argc: Int, argv: CPointer<COpaquePointerVar>?) {
+    rdmaCaptureError(Unit) {
+        val fn = handle!!.asStableRef<Any>().get()
+        val values = Array<Any?>(argc) { i -> argv!![i]?.let { h ->
+            val ref = h.asStableRef<Any>()
+            try { ref.get() } finally { ref.dispose() }
+        } }
+        val composer = checkNotNull(rdmaGetCurrentComposer()) { "No active native Composer" }
+        @Suppress("UNCHECKED_CAST")
+        when (argc) {
+            0 -> (fn as (androidx.compose.runtime.Composer, Int) -> Unit)(composer, 0)
+            1 -> (fn as (Any?, androidx.compose.runtime.Composer, Int) -> Unit)(values[0], composer, 0)
+            else -> error("Native composable content supports zero or one argument")
+        }
+    }
+}

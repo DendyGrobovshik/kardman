@@ -52,6 +52,7 @@ data class ChangelogChange(
     /** A native build of this declaration contains whole-class forwarding. */
     val nativeClassReplacement: Boolean = false,
     val nativeSuspendSlot: Boolean = false,
+    val nativeComposableSlot: Boolean = false,
 )
 
 /** The kind of release that wrote a changelog entry. */
@@ -78,6 +79,7 @@ data class ChangelogEntry(
     val type: ReleaseType = ReleaseType.DYNAMIC,
     /** Static host SDK includes native suspend dispatch and JS completion endpoints. */
     val nativeSuspendBridge: Boolean = false,
+    val nativeComposableBridge: Boolean = false,
 )
 
 /**

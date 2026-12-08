@@ -46,3 +46,15 @@ publishing {
         }
     }
 }
+
+// Source preparation runs in an isolated compiler process, before Compose lowering.
+val polyfillCompiler by configurations.creating
+dependencies { polyfillCompiler(libs.kotlin.compiler.embeddable) }
+tasks.register<JavaExec>("preparePolyfill") {
+    dependsOn(tasks.jar, ":shared-runtime:exportPolyfillLibraries")
+    classpath = sourceSets.main.get().runtimeClasspath + polyfillCompiler
+    mainClass.set("io.github.dendygrobovshik.kardman.plugin.RdmaPolyfillPreprocessor")
+    args(providers.gradleProperty("polyfillDir").getOrElse(""),
+        rootProject.file("shared-runtime/build/rdma/polyfill-libraries.json").absolutePath,
+        tasks.jar.get().archiveFile.get().asFile.absolutePath)
+}

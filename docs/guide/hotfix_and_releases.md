@@ -133,23 +133,34 @@ changelog's `h` and fails if there is none.
 
 A hotfixed function runs its new version **everywhere** — for plugins, for other
 polyfills and for kernel code that calls it. Where that cannot be guaranteed yet, the
-release refuses the hotfix instead of shipping a partial one. Today a changed symbol can
-be hotfixed when it is a top-level `@RDMA` function that is
+release refuses the hotfix instead of shipping a partial one. Today top-level `@RDMA`
+functions support dynamic replacement for:
 
-- not `@Composable` (not a widget),
-- without parameters or a result of a function type.
+- ordinary and suspend functions without function-typed parameters or results;
+- `@Composable` functions with supported widget parameters, including callbacks and
+  content, returning `Unit` or a supported bridge value (no function-typed result).
+
+An emulatable composable uses the same native composition as its original implementation:
+`remember`, observable state, effects and recomposition continue through the existing
+Compose bridge. Native content executes on the UI thread. Updates are loaded before
+creating the composition, at a cold update point.
 
 Both ordinary and suspend functions are supported. A native caller of a replaced suspend
 function releases its thread while waiting for JS and resumes on its dispatcher. The
 target host must contain the suspend slot and completion bridge; release validation checks
 the historical native capabilities.
 
-A dynamic release that changes a widget or an unsupported callable/class shape
-is rejected with the symbol and the reason; ship it with an app update. *Adding* new
+Composable replacements likewise require their bridge and, for existing functions, a
+slot in the targeted native host. An SDK update cannot add a missing slot to an already
+installed binary. A static release which cannot backport its change sets an availability
+floor for the affected API and callers; plugin validation enforces that floor.
+
+A dynamic release that changes a non-emulatable widget or an unsupported callable/class
+shape is rejected with the symbol and the reason; ship it with an app update. *Adding* new
 symbols is possible when they compile to JS: older apps get them as polyfills. A symbol
 that calls a platform SDK or a JVM/Native-only library cannot run as a polyfill — write a
-manual `@Polyfill` for it or ship it with an app update. New widgets cannot be polyfilled
-yet.
+manual `@Polyfill` for it or ship it with an app update. A new widget built from supported
+Compose operations and existing `@RDMA` primitives can be delivered as a polyfill.
 
 For a newly added concrete class, F can install its factory, property accessors, methods and
 companion getters on an older host. The class must have a single primary constructor. Its

@@ -60,6 +60,9 @@ object RdmaSignatureClassifier {
             if (oldSig != null && (decl.fqn in oldSignatures.suspendFunctions) != decl.suspend) {
                 errors += "${decl.fqn}: suspend modifier changed (incompatible call ABI)"
             }
+            if (oldSig != null && (decl.fqn in oldSignatures.composableFunctions) != decl.composable) {
+                errors += "${decl.fqn}: composable modifier changed (incompatible call ABI)"
+            }
             if (oldSig != null) errors += classifyCallable(decl.fqn, oldSig, newSig.map(RdmaParameterSignature::toSignatureEntry))
         }
         return Report(errors)

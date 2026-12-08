@@ -133,7 +133,7 @@ Both sets are pre-built and live in the store; the app downloads what it needs b
 
 1. **Auto-emulatable** — the materializer generates JS itself → auto-polyfill.
 2. **Manually-emulatable** — the auto-materializer can't, but a human rewrites the semantics through `@RDMA` primitives → manual polyfill.
-3. **Non-emulatable (fundamentally native)** — there is no JS version (widget, Compose base protocol, JNI capability) → a polyfill is impossible → only `@Deprecated` → honest removal.
+3. **Non-emulatable (fundamentally native)** — there is no JS version (native UI primitive, Compose base protocol, JNI capability) → a polyfill is impossible → only `@Deprecated` → honest removal.
 
 Everything that can be emulated, automatically or by hand, is emulated. Nothing is special by
 kind: a `@Composable` widget built from `@RDMA` primitives, a class, a function all follow the same
@@ -147,9 +147,13 @@ materializer's JS compile stays the final judge: a call the check misses fails t
 it never ships. The compiler cannot tell level 2 from level 3; a human makes the distinction by
 writing a manual polyfill.
 
-*Current limit:* the materializer cannot build widget polyfills yet, so a `@Composable` symbol is
-still treated as non-emulatable (it anchors the `floor`). This is an implementation gap, not part
-of the model.
+Top-level `@Composable @RDMA` functions follow this rule in the implementation too: F/R
+are compiled through the shared typed guest bridge and Compose compiler. They use the
+native composition rather than creating another Recomposer. Their ordinary supported
+result type is preserved, including `Unit`. Existing native call sites require the baked
+composable slot and runtime bridge; the release gate checks each historical host.
+Platform analyses must agree on the public ABI. Distinct platform-specific source bodies
+are not auto-materialized as one common F/R body; use a portable manual polyfill.
 
 ### 5.3 `floor(S)` and `minHost`
 
@@ -158,7 +162,12 @@ of the model.
 - `S` non-emulatable → `floor(S)` = the version of its introduction (static release);
 - `S` emulatable → `floor(S)` = the maximum `floor` of non-emulatable symbols in its transitive closure (or 0).
 
-**`minHost(plugin) = max(floor(S))`** over the symbols used. `floor` is computed by the kernel compiler from the IR + the usage graph and put into the manifest. Only **non-emulatable** symbols set the lower bound — an emulatable symbol can be polyfilled back to its non-emulatable anchors.
+**`minHost(plugin) = max(floor(S))`** over the symbols used. `floor` is computed from the
+IR, usage graph and release availability, then put into the manifest. An emulatable symbol
+can be polyfilled back to its non-emulatable anchors only where the required bridge is
+available. If a static release cannot deliver F to an older native host, its affected APIs
+and transitive callers inherit that availability floor. A dynamic release cannot silently
+skip such a host and fails validation instead.
 
 **`floor` in the manifest and its recalculation.** Each symbol in the manifest carries a `floor` (0 — no restrictions, or N). It is recalculated recursively: as soon as a non-emulatable anchor appears or changes in the transitive closure, the `floor` of all dependent symbols updates.
 
@@ -285,7 +294,7 @@ The replacement invariant below applies to every dynamic release of an existing 
 
 The source Kotlin contains a function call; it compiles to a function call in JS. What actually gets invoked — native via JSI/JNI or the polyfill in JS — is determined **at bundle load time**. Mechanically this is just putting a function on a JS object; the caller doesn't care. **The polyfill takes priority over the native** (this is exactly a hotfix); the priority is remembered at load time, with no per-call dynamic checks.
 
-A polyfill replaces a kernel symbol **everywhere**: for plugin code, which calls it through `RDMA.*`, and for native kernel code, which reaches it through hotfix slots (`RDMA.installSlot`). JS is executed only by the Hermes thread, so a native caller on another thread waits for it ([runtime_rework.md §6.4](runtime_rework.md)). A change that some call sites could not run yet — today functions with function-typed parameters or results, widgets, top-level properties and unsupported class shapes — is refused as a hotfix and needs a static release ([runtime_rework.md §6.8](runtime_rework.md)).
+A polyfill replaces a kernel symbol **everywhere**: for plugin code, which calls it through `RDMA.*`, and for native kernel code, which reaches it through hotfix slots (`RDMA.installSlot`). JS is executed only by the Hermes thread, so a native caller on another thread waits for it ([runtime_rework.md §6.4](runtime_rework.md)). A change that some call sites could not run yet — today ordinary functions with function-typed parameters, any function-typed result, top-level properties and unsupported class shapes — is refused as a hotfix and needs a static release ([runtime_rework.md §6.8](runtime_rework.md)).
 
 ### 6.5 Shared-state detection (deferred optimization)
 

@@ -80,6 +80,11 @@ object RdmaSlots {
 
     /** Runs the hotfix [blockId] with the callable's arguments, or returns [fallthrough]. */
     fun invokeNative(blockId: Long, args: Array<Any?>, paramDescs: String, resultDesc: String, fallthrough: Any): Any? =
+        if (paramDescs.startsWith("@composable:")) rdmaWithComposer(args[1]) {
+            invokeBridge(blockId, args, paramDescs, resultDesc, fallthrough)
+        } else invokeBridge(blockId, args, paramDescs, resultDesc, fallthrough)
+
+    private fun invokeBridge(blockId: Long, args: Array<Any?>, paramDescs: String, resultDesc: String, fallthrough: Any): Any? =
         memScoped {
             val status = alloc<IntVar>()
             val handle = rdma_nativeInvokeSlot(

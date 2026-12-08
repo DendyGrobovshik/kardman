@@ -680,6 +680,7 @@ private val _register = run {
     rdmaRegisterFunction("rdma_suspendException", staticCFunction(::rdma_suspendException))
     rdmaRegisterFunction("rdma_suspendCancellation", staticCFunction(::rdma_suspendCancellation))
     rdmaRegisterFunction("rdma_invokeFunction", staticCFunction(::rdma_invokeFunction))
+    rdmaRegisterFunction("rdma_invokeComposableFunction", staticCFunction(::rdma_invokeComposableFunction))
     rdmaRegisterFunction("rdma_listSize", staticCFunction(::rdma_listSize))
     rdmaRegisterFunction("rdma_listGet", staticCFunction(::rdma_listGet))
     rdmaRegisterFunction("rdma_listSet", staticCFunction(::rdma_listSet))

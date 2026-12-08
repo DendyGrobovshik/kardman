@@ -87,6 +87,7 @@ internal object RdmaReversePolyfills {
             val implementationProblem = nodes.asSequence().flatMap { byNode[it].orEmpty().asSequence() }
                 .firstOrNull { !it.emulatable }?.let { declaration ->
                     "${declaration.fqn} cannot execute in Hermes" +
+                        declaration.emulationBlocker?.let { " ($it)" }.orEmpty() +
                         declaration.nativeRefs.takeIf { it.isNotEmpty() }?.joinToString(prefix = " (", postfix = ")").orEmpty()
                 }
             val problem = rootProblem ?: implementationProblem

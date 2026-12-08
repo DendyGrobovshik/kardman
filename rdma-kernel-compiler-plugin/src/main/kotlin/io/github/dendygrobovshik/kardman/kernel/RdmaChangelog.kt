@@ -66,7 +66,7 @@ object RdmaChangelog {
      */
     fun bake(changelog: Changelog, module: String): Changelog {
         val version = nextVersion(changelog)
-        val entry = ChangelogEntry(version, Instant.now().toString(), module, emptyList(), ReleaseType.STATIC, nativeSuspendBridge = true)
+        val entry = ChangelogEntry(version, Instant.now().toString(), module, emptyList(), ReleaseType.STATIC, nativeSuspendBridge = true, nativeComposableBridge = true)
         return changelog.copy(h = version, entries = changelog.entries + entry)
     }
 
@@ -156,13 +156,15 @@ object RdmaChangelog {
             val d = declByFqn[fqn]
             changes += ChangelogChange(fqn, ChangelogChangeKind.ADD, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind,
                 nativeClassReplacement = d?.classPolyfill?.api?.nativeReplacement == true,
-                nativeSuspendSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.suspend && d.hotfixBlocker == null)
+                nativeSuspendSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.suspend && d.hotfixBlocker == null,
+                nativeComposableSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.composable && d.hotfixBlocker == null)
         }
         for (fqn in dirty.changed.sorted()) {
             val d = declByFqn[fqn]
             changes += ChangelogChange(fqn, ChangelogChangeKind.MODIFY, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind,
                 nativeClassReplacement = d?.classPolyfill?.api?.nativeReplacement == true,
-                nativeSuspendSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.suspend && d.hotfixBlocker == null)
+                nativeSuspendSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.suspend && d.hotfixBlocker == null,
+                nativeComposableSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.composable && d.hotfixBlocker == null)
         }
         for (fqn in dirty.removed.sorted()) changes += ChangelogChange(fqn, ChangelogChangeKind.REMOVE, null)
         return changes
@@ -244,6 +246,7 @@ object RdmaChangelog {
             changes = changes,
             type = type,
             nativeSuspendBridge = type == ReleaseType.STATIC,
+            nativeComposableBridge = type == ReleaseType.STATIC,
         )
         return changelog.copy(
             h = if (bumpH) version else changelog.h,

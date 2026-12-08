@@ -219,9 +219,9 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
             appendLine(JNI_ENTRY_ANNOTATION)
             appendLine("@Composable")
             appendLine("@NonRestartableComposable")
-            appendLine("fun $entryName($sig) {")
+            appendLine("fun $entryName($sig)${if (fn.returnType.type is RdmaType.UnitType) "" else ": Any?"} {")
             params.forEachIndexed { i, p -> append(resolvedDecl(p, i)) }
-            appendLine("    ${fn.qualifiedName}(")
+            appendLine("    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return "}${fn.qualifiedName}(")
             params.forEach { p -> appendLine("        ${p.name} = ${p.name},") }
             appendLine("    )")
             appendLine("}")
@@ -395,7 +395,7 @@ void initWidgetJniCache(JNIEnv* env) {
                 (if (hasDefaults) "I" else "") +
                 "Landroidx/compose/runtime/Composer;" +
                 changedJniSuffix(if (hasDefaults) params.size + 1 else params.size)
-            out.write("    g_widgetCache.widget_${fn.jniId} = env->GetStaticMethodID(g_widgetCache.entriesClass, \"${ids.function(fn)}\", \"(${sig})V\");\n")
+            out.write("    g_widgetCache.widget_${fn.jniId} = env->GetStaticMethodID(g_widgetCache.entriesClass, \"${ids.function(fn)}\", \"(${sig})${if (fn.returnType.type is RdmaType.UnitType) "V" else "Ljava/lang/Object;"}\");\n")
         }
         out.write("""}
 
@@ -436,6 +436,16 @@ $nsClose} // namespace rdma
             }
         }.joinToString("")
         val changedArgs = changedCallArgs(if (hasDefaults) arity + 1 else arity)
+        val functionResult = fn.returnType.type as? RdmaType.FunctionType
+        val jsResult = when {
+            fn.returnType.type is RdmaType.UnitType -> "return jsi::Value::undefined();"
+            functionResult == null -> "return rdmaResultToJsi(r, result);"
+            else -> """try {
+                    auto converted = rdmaWrapNativeFunction(r, jvm, static_cast<jobject>(result.ref), "${RdmaCallbackDescs.joined(functionResult.parameters)}", "${RdmaCallbackDescs.of(functionResult.returnType)}");
+                    if (result.ref) e->DeleteGlobalRef(static_cast<jobject>(result.ref));
+                    return converted;
+                } catch (...) { if (result.ref) e->DeleteGlobalRef(static_cast<jobject>(result.ref)); throw; }"""
+        }
         return """
     {
         auto fn = jsi::Function::createFromHostFunction(
@@ -449,14 +459,14 @@ ${if (hasDefaults) "                int mask = 0;\n" else ""}$extractions
                 RdmaResult result = rdmaCallUi([jvm, composer$captureList]() -> RdmaResult {
                     JNIEnv* e = getEnv(jvm);
                     if (!e) return RdmaResult::undefined();
-                    e->CallStaticVoidMethod(g_widgetCache.entriesClass, g_widgetCache.widget_${fn.jniId}, ${callArgs}composer, $changedArgs);
+                    ${if (fn.returnType.type is RdmaType.UnitType) "e->CallStaticVoidMethod" else "jobject returned = e->CallStaticObjectMethod"}(g_widgetCache.entriesClass, g_widgetCache.widget_${fn.jniId}, ${callArgs}composer, $changedArgs);
                     RdmaResult err;
                     if (captureJniError(e, err)) return err;
 $cleanups
-                    return RdmaResult::undefined();
+                    ${if (fn.returnType.type is RdmaType.UnitType) "return RdmaResult::undefined();" else "jobject global = returned ? e->NewGlobalRef(returned) : nullptr; if (returned) e->DeleteLocalRef(returned); return RdmaResult::hostValue(global, \"${RdmaCallbackDescs.of(fn.returnType)}\");"}
                 });
                 if (result.kind == RdmaResultKind::Error) return rdmaResultToJsi(r, result);
-                return jsi::Value::undefined();
+                $jsResult
             });
         ${packageLocal(fn.kotlinPackage)}.setProperty(rt, "$jsName", std::move(fn));
     }

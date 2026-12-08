@@ -34,6 +34,7 @@ import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
 object RdmaPluginComposeCallChecker : FirExpressionChecker<FirFunctionCall>(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(expression: FirFunctionCall) {
+        if (RdmaPluginTransformState.isGeneratedSource(context.containingFile?.path)) return
         val symbol = expression.calleeReference.toResolvedSymbol<FirNamedFunctionSymbol>() ?: return
         val fqn = symbol.callableId.asSingleFqName().asString()
         if (ComposeAllowlist.isAllowed(fqn)) return
@@ -49,6 +50,7 @@ object RdmaPluginComposeCallChecker : FirExpressionChecker<FirFunctionCall>(MppC
 object RdmaPluginComposeImportChecker : FirDeclarationChecker<FirFile>(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(declaration: FirFile) {
+        if (RdmaPluginTransformState.isGeneratedSource(declaration.sourceFile?.path)) return
         for (imp in declaration.imports) {
             val fqn = imp.importedFqName?.asString() ?: continue
             if (ComposeAllowlist.isAllowed(fqn)) continue

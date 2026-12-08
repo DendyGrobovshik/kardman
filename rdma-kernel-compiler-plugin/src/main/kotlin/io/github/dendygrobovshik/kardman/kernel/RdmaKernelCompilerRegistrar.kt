@@ -291,7 +291,8 @@ class RdmaKernelGenerationExtension(
             // `actual` implementations differ (and so do their hashes).
             val index = RdmaSymbolIndexer.index(moduleFragment)
             val declarations = RdmaClassPolyfills.describe(index.declarations, classInfos, enums)
-            val analysis = RdmaAnalysis(moduleId ?: "", declarations, index.uses, index.polyfills, index.bridgeFunctions)
+            val callables = index.bridgeFunctions.map { c -> c.copy(api = functions.find { it.qualifiedName == c.fqn } ?: c.api) }
+            val analysis = RdmaAnalysis(moduleId ?: "", declarations, index.uses, index.polyfills, callables, RdmaBridgeManifest.collect(pluginContext, RdmaManifest(classes = classInfos, functions = functions, enums = enums), callables.mapNotNull { it.api }))
             val analysisJson = Json.encodeToString(RdmaAnalysis.serializer(), analysis)
             val platform = if (isCapi) "ios" else "android"
             File(dir, "kernel_manifest_$platform.json").also { it.parentFile.mkdirs() }.writeText(analysisJson)

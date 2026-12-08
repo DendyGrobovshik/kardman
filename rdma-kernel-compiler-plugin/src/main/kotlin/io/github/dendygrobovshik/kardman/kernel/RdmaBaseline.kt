@@ -67,6 +67,7 @@ object RdmaBaseline {
             analysis.moduleId,
             signatures = callables.associate { it.fqn to it.signature.orEmpty().map(RdmaParameterSignature::toSignatureEntry) },
             suspendFunctions = callables.filter { it.suspend }.map { it.fqn }.toSet(),
+            composableFunctions = callables.filter { it.composable }.map { it.fqn }.toSet(),
             returnTypes = callables.mapNotNull { decl -> decl.returnType?.let { decl.fqn to it } }.toMap(),
         )
     }

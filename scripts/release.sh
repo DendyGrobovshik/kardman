@@ -71,6 +71,15 @@ PYLIB
     scratch="$(mktemp -d)"
     mkdir -p "$scratch/src"
     cp "${sources[@]}" "$scratch/src/"
+    local polyfill_plugins='id("org.jetbrains.kotlin.multiplatform") version "'"$KOTLIN_VERSION"'"'
+    if [ -f "$dir/polyfill-api.json" ]; then
+        "$ROOT_DIR/gradlew" -p "$ROOT_DIR" :rdma-plugin-compiler-plugin:preparePolyfill -PpolyfillDir="$dir" --console=plain
+        # Keep only the prepared files: originals have not had state/effect calls rewritten.
+        rm -rf "$scratch/src"
+        mkdir -p "$scratch/src"
+        cp "$dir/prepared/"*.kt "$scratch/src/"
+        polyfill_plugins="$polyfill_plugins; id(\"org.jetbrains.kotlin.plugin.compose\") version \"$KOTLIN_VERSION\""
+    fi
 
     cat > "$scratch/settings.gradle.kts" <<EOF
 pluginManagement { repositories { mavenLocal(); mavenCentral(); google(); gradlePluginPortal() } }
@@ -78,7 +87,7 @@ dependencyResolutionManagement { repositories { mavenLocal(); mavenCentral(); go
 rootProject.name = "rdma-polyfill"
 EOF
     cat > "$scratch/build.gradle.kts" <<EOF
-plugins { id("org.jetbrains.kotlin.multiplatform") version "$KOTLIN_VERSION" }
+plugins { $polyfill_plugins }
 kotlin {
     js(IR) {
         browser(); binaries.executable()

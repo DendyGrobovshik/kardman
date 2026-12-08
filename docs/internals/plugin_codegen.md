@@ -33,6 +33,11 @@ A plugin is compiled twice:
 | `RdmaRuntimeBridge.kt` | Gradle plugin | the guest bridge: `external object RDMA`, `rdmaRegisterComponent`, state factories, effect helpers, collection classifiers, prototype hooks, the recomposition tracer (`RDMA.installTracer`, [threads_and_performance.md](../guide/threads_and_performance.md#recomposition-tracer)) |
 | `plugin.json` | compiler plugin | the plugin contract: id, the kernel symbols it uses, the kernel version it was built against |
 
+The stub generator, guest bridge source and Compose allowlist live in `rdma-types` and
+are shared with composable F/R. `preparePolyfill` analyzes materialized Kotlin/JS with the
+same state/effect rewrites, using the exact libraries exported by the selected toolchain.
+Generated bridge/stub files bypass rewriting. The final build runs the Compose compiler.
+
 ## Kernel stubs
 
 `RdmaKernelStubGenerator` turns each kernel module's `rdma_api.json` into ordinary Kotlin
@@ -60,7 +65,9 @@ inline fun Person(name: String, age: Int): Person = RdmaAbi.rdmaZnew_Person(name
   (`HttpMethod.GET` → `"GET"`); not a `value class`, which would be boxed in generic
   positions (`List<HttpMethod>`, `MutableState<HttpMethod>`, lambda parameters).
 - **Widgets** are non-inline `@Composable` functions, so the Compose compiler handles them
-  as usual; the body calls `RdmaAbi.rdmaZwidget_<Name>(…)`.
+  as usual; the body calls `RdmaAbi.rdmaZwidget_<Name>(…)` and preserves its actual result
+  type, including `Unit`. Native widget entries marshal non-Unit results through the same
+  typed value conversions as ordinary functions.
 - **`suspend`** stubs are `suspend inline` and use `suspendCancellableCoroutine` +
   `RDMA.registerContinuation`; cancellation calls `RDMA.cancelContinuation` when the host
   has it ([suspend.md](suspend.md)).

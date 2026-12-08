@@ -295,3 +295,15 @@ fun rdmaVtableGet(obj: Any): Long = vtables[obj] ?: 0L
 
 /** `rdma_onComponentsChanged` (registered in the C ABI function registry). */
 fun rdma_onComponentsChanged() = RdmaComposeHost.onComponentsChanged()
+
+/** Transfers a composable result to the typed C ABI marshaller. */
+fun rdmaWidgetResult(value: Any?): kotlinx.cinterop.COpaquePointer? =
+    value?.let { kotlinx.cinterop.StableRef.create(it).asCPointer() }
+
+/** Binds the native caller's composition for nested Composer protocol operations. */
+internal inline fun <T> rdmaWithComposer(composer: Any?, block: () -> T): T {
+    require(composer is androidx.compose.runtime.Composer) { "Missing native Composer" }
+    val previous = currentComposerHolder
+    currentComposerHolder = composer
+    return try { block() } finally { currentComposerHolder = previous }
+}

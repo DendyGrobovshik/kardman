@@ -24,6 +24,10 @@ if scenario == "suspend":
                'SUSPEND_CLASS_INIT: suspend-js-v2')
     screen = 'bob:services/suspend-replacement'
     forbidden = 'SUSPEND_CLASS_INIT: suspend-native-v1'
+elif scenario == "composable":
+    markers = ('COMPOSABLE_REPLACEMENT_NATIVE: OK', 'COMPOSABLE_REPLACEMENT_PLUGIN: OK')
+    screen = 'bob:services/composable-replacement'
+    forbidden = None
 else:
     assert scenario == "class"
     markers = ('CLASS_REPLACEMENT_UI: OK', 'CLASS_REPLACEMENT: OK',
@@ -35,11 +39,11 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=kwargs.pop('check', True), timeout=kwargs.pop('timeout', 60), **kwargs)
 
 def assert_log(text):
-    failures = [line for line in text.splitlines() if "JS(error):" in line and "suspend plugin:" in line]
+    failures = [line for line in text.splitlines() if ("JS(error):" in line and "suspend plugin:" in line) or ('COMPOSABLE_REPLACEMENT_' in line and '_FAILED:' in line)]
     assert not failures, "\n".join(failures)
     for marker in markers:
         assert marker in text, 'Missing ' + marker
-    assert forbidden not in text, 'Old native initializer ran'
+    if forbidden is not None: assert forbidden not in text, 'Old native initializer ran'
 
 if platform == 'android':
     serial = os.environ['ANDROID_SERIAL']
@@ -59,7 +63,7 @@ if platform == 'android':
     text = ''
     for _ in range(120):
         text = adb('logcat', '-d', capture_output=True, text=True).stdout
-        if all(marker in text for marker in markers) or 'FATAL EXCEPTION:' in text or 'Fatal signal' in text or 'JS(error): IllegalStateException: suspend plugin:' in text:
+        if all(marker in text for marker in markers) or 'FATAL EXCEPTION:' in text or 'Fatal signal' in text or 'JS(error): IllegalStateException: suspend plugin:' in text or '_FAILED:' in text:
             break
         time.sleep(.5)
     (work / 'android.log').write_text(text)
@@ -89,7 +93,7 @@ elif platform == 'ios':
         for _ in range(120):
             time.sleep(.5)
             text = log.read_text(errors='replace')
-            if all(marker in text for marker in markers) or proc.poll() is not None or 'JS(error): IllegalStateException: suspend plugin:' in text:
+            if all(marker in text for marker in markers) or proc.poll() is not None or 'JS(error): IllegalStateException: suspend plugin:' in text or '_FAILED:' in text:
                 break
         assert_log(text)
     finally:

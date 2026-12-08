@@ -501,5 +501,21 @@ jobject materializeArray(JNIEnv* env, jsi::Runtime& rt, JavaVM* jvm, jsi::Object
     return list;
 }
 
+// A callback list uses value semantics just like the widget's existing list bridge.
+jsi::Value rdmaWrapNativeCallbackList(jsi::Runtime& rt, JavaVM* jvm, jobject value) {
+    if (!value) return jsi::Value::null();
+    auto* env = getEnv(jvm);
+    const auto& cache = listJni(env);
+    auto size = env->CallIntMethod(value, cache.size);
+    jsi::Array array(rt, size);
+    for (int32_t i = 0; i < size; ++i) {
+        jobject element = env->CallObjectMethod(value, cache.get, i);
+        checkAndThrowJs(env, rt);
+        array.setValueAtIndex(rt, i, rdmaWrapNativeFunction(rt, jvm, element, "", "kotlin.Unit"));
+        if (element) env->DeleteLocalRef(element);
+    }
+    return rt.global().getPropertyAsObject(rt, "RDMA").getPropertyAsFunction(rt, "composableListFromArray").call(rt, array);
+}
+
 } // namespace rdma
 } // namespace facebook

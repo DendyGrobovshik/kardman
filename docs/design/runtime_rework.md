@@ -601,8 +601,9 @@ is typed exactly like plugin code. Polyfills for classes remain out of scope.
 
 ### 6.1 Scope
 
-Top-level non-composable `@RDMA` functions, including suspend functions, without function-typed
-parameters/results have native dispatch slots. Final scalar-API classes additionally
+Top-level ordinary and suspend `@RDMA` functions without function-typed parameters/results
+have native dispatch slots. Top-level `@Composable @RDMA` functions also have slots with
+supported widget parameters (including callbacks/content) and non-function results. Final scalar-API classes additionally
 support whole-class replacement (§6.5), including construction and public/internal
 member accesses from native callers. Class methods are not replaced independently.
 
@@ -617,10 +618,17 @@ member accesses from native callers. Class methods are not replaced independentl
   Not hotfixed: a static load, a volatile load and a predictable branch.
 - A cell registers itself with the runtime by FQN (C++ registry on Android, `RdmaSlots`
   on iOS); `RDMA.installSlot` fills it. Either may come first.
-- Slotted today: top-level `@RDMA` functions, including suspend functions, that are not
-  `@Composable` and have no function-typed parameter or result. Suspend slots tail-call
-  an asynchronous runtime helper; the caller releases its thread and resumes on its
-  dispatcher ([suspend.md](../internals/suspend.md#dynamic-implementations)).
+- Slotted today: top-level ordinary and suspend `@RDMA` functions without function-typed
+  parameters/results, plus composables with supported widget parameters and no
+  function-typed result. Suspend slots tail-call an asynchronous runtime helper; the
+  caller releases its thread and resumes on its dispatcher
+  ([suspend.md](../internals/suspend.md#dynamic-implementations)).
+- Composable slots normalize user arguments, hidden default masks and the active Composer.
+  F/R use shared typed stubs and plugin state/effect rewrites, then the Compose compiler.
+  They use the existing native composition and preserve the actual result type. Changed
+  flags are conservative; no stability assumption or second Recomposer is introduced.
+  Native content runs on the UI thread. See
+  [hotfix_slots.md](../internals/hotfix_slots.md#composable-replacements).
 
 ### 6.3 Registration
 
@@ -806,8 +814,9 @@ against the stubs) is designed and done afterwards (§11).
 
 A dynamic release ships changed symbols as F polyfills. Per §2.7 a symbol may be
 hotfixed only if every call site can run the new version. The kernel indexer marks each
-declaration `hotfixable`: today that is a top-level `@RDMA` function, ordinary or
-suspend, that is not `@Composable` and has no function-typed parameter or result. Supported
+declaration `hotfixable`: today that is a top-level ordinary or suspend `@RDMA` function
+without function-typed parameters/results, or a top-level composable with supported widget
+parameters and no function-typed result. Supported
 whole-class entries also pass when every target native H has the class bridge (§6.5). A dynamic
 release whose polyfill entries include a symbol that existed before (`modify` — directly
 changed or through its private closure) and is not hotfixable is rejected with a message
@@ -816,6 +825,12 @@ naming the symbol and the reason; such a change needs a static release. Added sy
 as coverage grows (§11). Suspend implementations additionally require the completion
 bridge and, for existing top-level functions, a suspend slot in every target native H.
 The release gate checks the historical capabilities, not just the current compiler.
+Composable implementations likewise require the normalized Composer bridge and, for
+existing functions, a native slot. Same-source SDK rebuilds retain distinct capabilities.
+If a static release cannot backport a change to an older host, affected APIs and transitive
+callers inherit its availability floor; a dynamic release instead fails validation.
+Merged platform analyses preserve their typed API and reject differing public ABIs.
+Different platform-specific source bodies need one portable manual polyfill.
 
 ## 7. Stage 5 — bring-up, verification, tests
 
@@ -957,19 +972,19 @@ once when its block was a remembered lambda (Android).
 | ~~Identity keys for `changed(object)`~~ | **done (2026-11-19):** the composer proxy passes kernel objects and states as themselves and other JS objects as `JsIdentityKey(id)` (a per-runtime `WeakMap`), for `changed` and effect keys, on both platforms ([compose_protocol.md](../internals/compose_protocol.md#object-keys)). Containers, plugin composables with object parameters, `remember(obj)` and object effect keys now skip as in Compose. Plugin objects compare by identity, not `equals` |
 | `StateFlow` / `Flow` across the bridge | Prototype kernel-owned and plugin-owned flows together. See [the pre-release plan](#12-pre-release-plan). |
 | Plugin subclassing redesign (paused, 2026-11-19) | Overrides compiled as real Kotlin functions with parameters (today: expression-body text without parameters), so native callers can pass arguments to an override (§6.7 step 3) |
-| Remaining hotfix coverage (§2.7): polyfills compiled against the stubs, lambdas, widgets, properties/statics | Every kind of symbol runs its new version everywhere; each item gets a short design first. Suspend callables are supported; function-valued signatures and widgets remain outside the supported subset |
+| Remaining hotfix coverage (§2.7): ordinary function-valued signatures, properties/statics | Every kind of symbol must run its new version everywhere. Suspend callables and supported top-level composables are implemented |
 | Whole-class updates beyond the initial subset (§6.5) | Final scalar-API classes are implemented. Inheritance, custom equality, richer member types and activation with existing instances remain separate work |
 | ~~Slots for `suspend` callables~~ | **done (2026-12-08):** native callers await a JS completion without blocking; ordinary and suspend methods share whole-class replacement. Android/iOS tests cover old native + new F and new native + old plugin. Cancellation forwards without joining remote `finally` |
 | Slots for callables with function-typed parameters/results | Needs kernel → JS lambda marshalling |
-| Slots for widgets | Needs a JS composable inside a kernel-driven composition |
+| ~~Slots for widgets~~ | **done (2026-12-08):** supported top-level composables use normalized native slots and shared F/R preprocessing; `Unit` and value results are preserved. Android/iOS probes cover native and plugin calls, native content, remember, effects and recomposition with unchanged old plugin HBC |
 | `is`/`as` against kernel types (§5.5) | Old hosts would still answer `false`; tied to versioning the call form (D2) |
 | Effects through the composer protocol | Works today; would only shrink the JVM pass |
 | `RdmaLock`: a framework lock for kernel code | Removes "our" deadlocks (§6.4) for code that uses it, without breaking §2.6: ownership follows the logical call across our thread switches (re-entry by the Hermes thread working for the owner is granted), and a Hermes thread waiting for it keeps serving the owner's queued requests (the rendezvous principle). `synchronized` and foreign locks stay the user's responsibility |
-| Polyfills compiled against the stubs (step 3.4) | Polyfills work through the text rewrite; gains type safety |
+| Polyfills compiled against the stubs (step 3.4) | Composable F/R use shared typed stubs; ordinary F/R retain their existing text rewrite |
 | Spot measurements (`demo/plugin/bench`) | Benchmarks planned on a large project |
 | `demo/versions` deprecation gate | The demo only shows the pipeline; its static release is not maintained |
 | Diagnostics for a call to a released block | A kernel that keeps a plugin lambda past its composition (e.g. a native delegate created once) calls a block the plugin already replaced and released; today the call does nothing, silently (found in the demo's iOS `ButtonList`, fixed there with `rememberUpdatedState`). At least a debug-build warning; the exact behaviour needs a short design |
-| Widget polyfills | The materializer cannot build a `@Composable` polyfill yet, so widgets stay non-emulatable anchors of the `floor` (`compatibility.md` §5.2 *current limit*) |
+| ~~Widget polyfills~~ | **done (2026-12-08):** shared typed stubs, state/effect rewrites and Compose lowering build F/R for supported composables. Native UI primitives remain non-emulatable anchors |
 | New field on an existing native class; layout fingerprint in the manifest | Open design questions (`compatibility.md` §6.7 *open*), to settle with the user |
 | Nullable primitive widget parameters (`Double?`, `Int?`, …) | A primitive widget argument crosses unboxed, so `null` cannot cross (an omitted argument still selects the default through the mask). Needs a boxed path for the nullable case |
 
@@ -994,5 +1009,5 @@ once when its block was a remembered lambda (Android).
 
 - Within one toolchain generation, run the same retained plugin HBC on an older and a newer host on each platform. Run new plugins with an old eligible host and its polyfills. Repeat first install, warm apply, offline restart and an update with a missing or failed bundle. Verify the active kernel behaviour and registered UI components after each step.
 - Exercise two real toolchain generations. The current generation e2e uses one compiler for both labels. Verify the generation sent by each client, the compiler and Hermes inputs used to produce each bundle, and fallback to a verified compatible release. Upgrade the app across generations while keeping the plugin's release number unchanged and check which HBC it executes.
-- Exercise platform-specific kernel bodies. With two analysis inputs for the same function returning different literals, release preparation emits the body from whichever analysis comes first. Represent a platform-specific implementation explicitly or reject the ambiguous polyfill during preparation.
+- Platform-specific kernel bodies are guarded during merged analysis: differing source bodies cannot become one automatic F/R implementation. Public signatures and suspend/composable ABI must agree. Tests cover this rejection and preservation of the common typed bridge API.
 - Make release publication recoverable. Moving the input analysis between `prepare` and `commit-release` leaves a published changelog with missing signature and source snapshots. Freeze inputs during preparation, verify a complete release before making it visible, and test retry after interruption.

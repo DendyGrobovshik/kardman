@@ -42,6 +42,7 @@ fun main() {
     registerComponent("class-replacement") { ClassReplacementProbe() }
     registerComponent("callback-semantics") { CallbackSemanticsProbe() }
     registerComponent("suspend-replacement") { SuspendReplacementProbe() }
+    registerComponent("composable-replacement") { ComposableReplacementProbe() }
     runServicesDemo()
 }
 

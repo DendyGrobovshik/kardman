@@ -251,7 +251,7 @@ import kotlinx.cinterop.toKString
         val params = classify(fn)
         val cName = CAbi.widget(moduleId, fn)
         val hasDefaults = params.any { it.hasDefault }
-        if (!hasDefaults) return "fun $cName(${params.joinToString(", ") { cParamSig(it) }}) {\n}\n"
+        if (!hasDefaults) return "fun $cName(${params.joinToString(", ") { cParamSig(it) }})${if (fn.returnType.type is RdmaType.UnitType) "" else ": COpaquePointer?"} {\n    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return null"}\n}\n"
         val sig = params.mapIndexed { i, p -> "${RdmaDefaultSupport.raw(i)}: ${cParamKotlinType(p)}" }
             .plus(listOf("mask: Int"))
             .joinToString(", ")
@@ -277,7 +277,7 @@ import kotlinx.cinterop.toKString
             }
         }
         val implArgs = params.joinToString(", ") { it.name }
-        return "fun $cName($sig) {\n$resolutions    ${cName}_impl($implArgs)\n}\n"
+        return "fun $cName($sig)${if (fn.returnType.type is RdmaType.UnitType) "" else ": COpaquePointer?"} {\n$resolutions    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return "}${cName}_impl($implArgs)\n}\n"
     }
 
     /**
@@ -291,14 +291,14 @@ import kotlinx.cinterop.toKString
         val cName = CAbi.widget(moduleId, fn)
         val sig = params.joinToString(", ") { "${it.name}: ${resolvedType(it)}" }
         val args = params.joinToString(", ") { "${it.name} = ${it.name}" }
-        return "@Composable\nfun ${cName}_widget($sig) {\n    ${fn.qualifiedName}($args)\n}\n"
+        return "@Composable\nfun ${cName}_widget($sig): ${RdmaComposablePolyfills.type(fn.returnType)} {\n    return ${fn.qualifiedName}($args)\n}\n"
     }
 
     private fun implStub(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
         val cName = CAbi.widget(moduleId, fn)
         val sig = params.joinToString(", ") { "${it.name}: ${resolvedType(it)}" }
-        return "fun ${cName}_impl($sig) {\n}\n"
+        return "fun ${cName}_impl($sig)${if (fn.returnType.type is RdmaType.UnitType) "" else ": COpaquePointer?"} {\n    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return null"}\n}\n"
     }
 
     private fun resolvedType(p: Param): String = when (p) {
@@ -377,8 +377,9 @@ import kotlinx.cinterop.toKString
         val args = params.joinToString(", ") { it.idName } +
             (if (hasDefaults) (if (params.isNotEmpty()) ", " else "") + "mask" else "")
         // Cached registry lookup: once per function, not per call (runtime_rework §3.9).
-        return "inline void $cName($decl) { static auto fn = (void (*)($types))rdma_lookupFunction(\"$cName\"); " +
-            "if (__builtin_expect(fn == nullptr, 0)) fn = (void (*)($types))rdma_lookupFunction(\"$cName\"); fn($args); }"
+        val result = if (fn.returnType.type is RdmaType.UnitType) "void" else "void*"
+        return "inline $result $cName($decl) { static auto fn = ($result (*)($types))rdma_lookupFunction(\"$cName\"); " +
+            "if (__builtin_expect(fn == nullptr, 0)) fn = ($result (*)($types))rdma_lookupFunction(\"$cName\"); ${if (result == "void") "" else "return "}fn($args); }"
     }
 
     // ---------------------------------------------------------------- C++ glue
@@ -455,6 +456,12 @@ $nsClose} // namespace rdma
         val ownedCleanups = params.mapIndexedNotNull { i, p ->
             if (p is Param.Ref) "                if (owned_p$i && cpp_p$i) rdma_disposeStableRef(cpp_p$i);\n" else null
         }.joinToString("")
+        val functionResult = fn.returnType.type as? RdmaType.FunctionType
+        val jsResult = when {
+            fn.returnType.type is RdmaType.UnitType -> "return jsi::Value::undefined();"
+            functionResult == null -> "return rdmaResultToJsiCAbi(r, result);"
+            else -> """return rdmaWrapNativeFunctionCAbi(r, result.ref, "${RdmaCallbackDescs.joined(functionResult.parameters)}", "${RdmaCallbackDescs.of(functionResult.returnType)}");"""
+        }
         return """
     {
         auto fn = jsi::Function::createFromHostFunction(
@@ -463,13 +470,13 @@ $nsClose} // namespace rdma
                 const RdmaHostArgs args(r, argv, count, ${params.indexOfLast { !it.hasDefault } + 1});
 ${if (hasDefaults) "                int32_t mask = 0;\n" else ""}$extractions
                 RdmaResult result = rdmaCallUi([$captureList]() -> RdmaResult {
-                    $cName($callArgs);
+                    ${if (fn.returnType.type is RdmaType.UnitType) "" else "void* returned = "}$cName($callArgs);
                     RdmaResult err;
                     if (captureCAbiError(err)) return err;
-                    return RdmaResult::undefined();
+                    ${if (fn.returnType.type is RdmaType.UnitType) "return RdmaResult::undefined();" else "return RdmaResult::hostValue(returned, \"${RdmaCallbackDescs.of(fn.returnType)}\");"}
                 });
 $ownedCleanups                if (result.kind == RdmaResultKind::Error) return rdmaResultToJsiCAbi(r, result);
-                return jsi::Value::undefined();
+                $jsResult
             });
         $target.setProperty(rt, "$jsName", std::move(fn));
     }
