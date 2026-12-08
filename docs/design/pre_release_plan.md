@@ -21,10 +21,10 @@ the proposed work queue.
 The backlog and audit in [runtime_rework.md](runtime_rework.md) retain historical
 context; an old unchecked item there is not evidence that the issue still exists.
 
-**Current focus:** KardmanHost session ownership (stage 3) and release preparation (stage 4).
 **Verified:** state-write ordering, recomposition, Composable class methods and widget
 Map/nullable primitive arguments on Android and iOS.
-**Paused:** direct Flow/StateFlow and presentation creation.
+**Paused:** KardmanHost, end-to-end release checks, direct Flow/StateFlow and presentation work
+(stages 3–6).
 
 ## Destination
 
@@ -73,10 +73,10 @@ must not be taken as a completed activation contract for whole-class replacement
 |---|---|---|
 | **1. State semantics — verified** | Complete iOS writes outside composition on Hermes and send coalesced apply notifications on the main queue. | One HBC fails on the old iOS host and passes on the fixed host. Android also passes the write-order, collection mutation and recomposition probes. |
 | **2. Finish the agreed bridge surface** | Composable methods of `@RDMA` classes; widget Map/nullable primitive gaps; targeted collection/component audits; separate default-argument design. | The agreed forms work on both platforms with old/new callers. Unsupported forms fail clearly. The supported API matrix and default rules are explicit. |
-| **3. KardmanHost and session lifetime** | Define and implement stop/start inside an embedding app, including native kernel state. | Two successive sessions have fresh kernel/plugin state, no surviving Kardman work or callbacks into the old runtime, and no disruption to the embedding app's own UI/state. |
-| **4. End-to-end release proof** | Exercise selection, delivery, activation and recovery as one system. | The compatibility/delivery matrix below passes on both platforms; no partial release becomes active. |
+| **3. KardmanHost and session lifetime — paused** | Define and implement stop/start inside an embedding app, including native kernel state. | Two successive sessions have fresh kernel/plugin state, no surviving Kardman work or callbacks into the old runtime, and no disruption to the embedding app's own UI/state. |
+| **4. End-to-end release proof — paused** | Exercise selection, delivery, activation and recovery as one system. | The compatibility/delivery matrix below passes on both platforms; no partial release becomes active. |
 | **5. Direct Flow / StateFlow — paused** | Resume only after the state, class and lifecycle model is clear and the pause is lifted. | Both directions preserve collection/cancellation and immediate native `.value` reads, with release-compatibility tests. Decide whether this is in the first public API before freezing it. |
-| **6. Release preparation and developer explanation** | Consolidate docs, performance evidence and a minimal example; then agree the presentation outline. | Docs match implemented guarantees and named limitations; the developer example runs on both platforms. Presentation creation starts only after outline agreement. |
+| **6. Release preparation and developer explanation — paused** | Consolidate docs, performance evidence and a minimal example; then agree the presentation outline. | Docs match implemented guarantees and named limitations; the developer example runs on both platforms. Presentation creation starts only after outline agreement. |
 
 ### Stage 1 boundary
 
@@ -180,5 +180,4 @@ changelog. The snapshot must match the inputs used to prepare the release.
 - Direct Flow/StateFlow and presentation work remain paused as specified above. The
   separate application being rewritten on Kardman remains out of scope.
 
-**Immediate next action:** settle how native kernel code declares state owned by
-KardmanHost, and finish the release-source snapshot checks.
+When stage 3 resumes, settle how native kernel code declares state owned by KardmanHost.
