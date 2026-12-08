@@ -151,9 +151,10 @@ object RdmaReleaseCli {
         if (static) {
             // Recompilation can add dispatch support without changing a declaration's source.
             val old = RdmaChangelog.lastKnown(changelog, module, RdmaChangelog.latestVersion(changelog))
+            val composeSlots = RdmaChangelog.nativeComposableSlots(analysis)
             for (declaration in analysis.declarations.filter { it.fqn in head && changes.none { change -> change.fqn == it.fqn } }) {
                 val suspendSlot = declaration.isRdma && declaration.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION && declaration.suspend && declaration.hotfixBlocker == null
-                val composableSlot = declaration.isRdma && declaration.kind == RdmaSymbolKind.TOP_LEVEL_FUNCTION && declaration.composable && declaration.hotfixBlocker == null
+                val composableSlot = declaration.fqn in composeSlots
                 val classBridge = declaration.classPolyfill?.api?.nativeReplacement == true
                 if (old[declaration.fqn]?.nativeSuspendSlot != suspendSlot || old[declaration.fqn]?.nativeClassReplacement != classBridge || old[declaration.fqn]?.nativeComposableSlot != composableSlot) {
                     changes += ChangelogChange(declaration.fqn, ChangelogChangeKind.MODIFY, declaration.hash,
@@ -614,14 +615,20 @@ object RdmaReleaseCli {
     private fun nativeComposableBridgeErrors(
         changelog: Changelog, analysis: RdmaAnalysis, dirty: RdmaDirtySet,
         result: PolyfillResult, hosts: List<Int>,
-    ): List<String> = analysis.declarations.filter { it.composable && it.fqn in result.entries }.mapNotNull { declaration ->
-        val missing = hosts.filter { host ->
-            val runtime = changelog.entries.lastOrNull { it.type == ReleaseType.STATIC && it.version <= host }?.nativeComposableBridge == true
-            val slot = declaration.fqn in dirty.added ||
-                RdmaChangelog.lastKnown(changelog, analysis.moduleId, host)[declaration.fqn]?.nativeComposableSlot == true
-            !runtime || !slot
+    ): List<String> = analysis.declarations.filter { it.fqn in result.entries }.flatMap { declaration ->
+        val methods = declaration.classPolyfill?.api?.let { api ->
+            (api.methods + api.internalMethods).mapNotNull { it.composable?.qualifiedName }
+        }.orEmpty()
+        val entries = if (declaration.composable) listOf(declaration.fqn) else methods
+        entries.mapNotNull { fqn ->
+            val missing = hosts.filter { host ->
+                val runtime = changelog.entries.lastOrNull { it.type == ReleaseType.STATIC && it.version <= host }?.nativeComposableBridge == true
+                val slot = fqn in dirty.added ||
+                    RdmaChangelog.lastKnown(changelog, analysis.moduleId, host)[fqn]?.nativeComposableSlot == true
+                !runtime || !slot
+            }
+            if (missing.isEmpty()) null else "$fqn: native Compose bridge is absent on hosts ${missing.joinToString()}"
         }
-        if (missing.isEmpty()) null else "${declaration.fqn}: native Compose bridge is absent on hosts ${missing.joinToString()}"
     }
 
     /** Current JS eligibility cannot supply a constructor bridge missing from an older host. */

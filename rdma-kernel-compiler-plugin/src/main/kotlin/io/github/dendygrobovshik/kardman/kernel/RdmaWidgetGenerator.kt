@@ -15,10 +15,11 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
-import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaType
 import io.github.dendygrobovshik.kardman.types.RdmaTypeRef
+import io.github.dendygrobovshik.kardman.types.widgetWireIndex
+import io.github.dendygrobovshik.kardman.types.widgetWireName
 import java.io.OutputStream
 
 /**
@@ -220,9 +221,11 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
             appendLine("@Composable")
             appendLine("@NonRestartableComposable")
             appendLine("fun $entryName($sig)${if (fn.returnType.type is RdmaType.UnitType) "" else ": Any?"} {")
-            params.forEachIndexed { i, p -> append(resolvedDecl(p, i)) }
-            appendLine("    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return "}${fn.qualifiedName}(")
-            params.forEach { p -> appendLine("        ${p.name} = ${p.name},") }
+            if (fn.receiverClass != null) append(resolvedDecl(fn, params.last(), params.lastIndex))
+            val arguments = if (fn.receiverClass == null) params else params.dropLast(1)
+            arguments.forEachIndexed { i, p -> append(resolvedDecl(fn, p, i)) }
+            appendLine("    ${if (fn.returnType.type is RdmaType.UnitType) "" else "return "}${fn.widgetTarget}(")
+            arguments.forEach { p -> appendLine("        ${p.name} = ${p.name},") }
             appendLine("    )")
             appendLine("}")
             appendLine()
@@ -270,7 +273,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
         is RdmaType.UnitType -> "Unit"
     }
 
-    private fun resolvedDecl(p: Param, i: Int): String {
+    private fun resolvedDecl(fn: RdmaFunctionInfo, p: Param, i: Int): String {
         // A `@Composable` lambda default cannot be expressed as an `if`-expression branch (Kotlin
         // does not propagate the `@Composable` expected type into branches). Use definite assignment
         // so each `content = ...` assignment coerces against the declared `@Composable` type.
@@ -283,7 +286,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
                 "        ${p.name} = $converted\n" +
                 "    }\n"
         }
-        return "    val ${p.name}: ${resolvedType(p)} = ${resolvedExpr(p, i)}\n"
+        return "    val ${p.name}: ${resolvedType(p)} = ${resolvedExpr(fn, p, i)}\n"
     }
 
     private fun contentExpr(p: Param.Content, raw: String): String = when (p.arity) {
@@ -292,7 +295,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
         else -> error("Content lambda arity ${p.arity} is not supported (only 0 or 1)")
     }
 
-    private fun resolvedExpr(p: Param, i: Int): String {
+    private fun resolvedExpr(fn: RdmaFunctionInfo, p: Param, i: Int): String {
         val raw = RdmaDefaultSupport.raw(i)
         // The raw is nullable (an omitted argument arrives as `null`); the resolved
         // value asserts non-null where the parameter type is non-null — a caller that
@@ -319,7 +322,7 @@ import io.github.dendygrobovshik.kardman.runtime.rdmaRememberContent1
         }
         val d = p.defaultValue
         return if (p.hasDefault && d != null) {
-            "if (${RdmaDefaultSupport.omitted(i)}) (${RdmaDefaultSupport.rewriteThis(d)}) else $converted"
+            "if (${RdmaDefaultSupport.omitted(i)}) (${fn.widgetDefault(d)}) else $converted"
         } else {
             converted
         }
@@ -416,9 +419,9 @@ $nsClose} // namespace rdma
     private fun hostFunction(fn: RdmaFunctionInfo): String {
         val params = classify(fn)
         val hasDefaults = params.any { it.hasDefault }
-        val jsName = RdmaBridgeNames.widget(fn.name)
+        val jsName = fn.widgetWireName
         val arity = params.size
-        val extractions = params.mapIndexed { i, p -> extraction(i, p) }.joinToString("")
+        val extractions = params.mapIndexed { i, p -> extraction(i, fn.widgetWireIndex(i), p) }.joinToString("")
         val captures = params.mapIndexed { i, p -> captureExpr(i, p) }.joinToString(", ")
         val captureList = buildString {
             if (captures.isNotEmpty()) append(", ").append(captures)
@@ -451,7 +454,7 @@ $nsClose} // namespace rdma
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$jsName"), $arity,
             [jvm](jsi::Runtime& r, const jsi::Value&, const jsi::Value* argv, size_t count) -> jsi::Value {
-                const RdmaHostArgs args(r, argv, count, ${params.indexOfLast { !it.hasDefault } + 1});
+                const RdmaHostArgs args(r, argv, count, ${fn.requiredWidgetArguments});
                 JNIEnv* e = getEnv(jvm);
                 if (!e) return jsi::Value::undefined();
 ${if (hasDefaults) "                int mask = 0;\n" else ""}$extractions
@@ -487,33 +490,33 @@ $cleanups
         is Param.ListVal, is Param.ListHandle -> "cpp_p$i"
     }
 
-    private fun extraction(i: Int, p: Param): String {
+    private fun extraction(i: Int, wire: Int, p: Param): String {
         val guarded = p.hasDefault
-        fun maskLine() = if (guarded) "                if (args[$i].isUndefined()) mask |= (1 << $i);\n" else ""
-        fun notUndef() = if (guarded) "!args[$i].isUndefined() && " else ""
+        fun maskLine() = if (guarded) "                if (args[$wire].isUndefined()) mask |= (1 << $i);\n" else ""
+        fun notUndef() = if (guarded) "!args[$wire].isUndefined() && " else ""
         return when (p) {
             is Param.Value -> when (p.jvmType) {
                 "kotlin.String" ->
                     "                jstring j_p$i = nullptr;\n" +
-                        "                if (${notUndef()}count > $i && args[$i].isString()) {\n" +
-                        "                    j_p$i = rdmaNewJString(e, r, args[$i].getString(r));\n" +
+                        "                if (${notUndef()}count > $wire && args[$wire].isString()) {\n" +
+                        "                    j_p$i = rdmaNewJString(e, r, args[$wire].getString(r));\n" +
                         "                }\n" +
                         "                jstring j_p${i}g = j_p$i ? (jstring)e->NewGlobalRef(j_p$i) : nullptr;\n" +
                         "                if (j_p$i) e->DeleteLocalRef(j_p$i);\n" +
                         maskLine()
                 "kotlin.Int" ->
-                    "                jint cpp_p$i = count > $i && ${notUndef()}args[$i].isNumber() ? (jint)args[$i].getNumber() : 0;\n" +
+                    "                jint cpp_p$i = count > $wire && ${notUndef()}args[$wire].isNumber() ? (jint)args[$wire].getNumber() : 0;\n" +
                         maskLine()
                 "kotlin.Long" ->
                     "                jlong cpp_p$i = 0;\n" +
                         // A plugin Long is a Kotlin/JS object (low, high), never a JS number.
-                        "                if (${notUndef()}count > $i && !args[$i].isUndefined() && !args[$i].isNull()) cpp_p$i = (jlong)rdmaCheckedJLong(r, args[$i]);\n" +
+                        "                if (${notUndef()}count > $wire && !args[$wire].isUndefined() && !args[$wire].isNull()) cpp_p$i = (jlong)rdmaCheckedJLong(r, args[$wire]);\n" +
                         maskLine()
                 "kotlin.Boolean" ->
-                    "                jboolean cpp_p$i = count > $i && ${notUndef()}args[$i].isBool() ? args[$i].getBool() : false;\n" +
+                    "                jboolean cpp_p$i = count > $wire && ${notUndef()}args[$wire].isBool() ? args[$wire].getBool() : false;\n" +
                         maskLine()
                 "kotlin.Double", "kotlin.Float" ->
-                    "                jdouble cpp_p$i = count > $i && ${notUndef()}args[$i].isNumber() ? args[$i].getNumber() : 0.0;\n" +
+                    "                jdouble cpp_p$i = count > $wire && ${notUndef()}args[$wire].isNumber() ? args[$wire].getNumber() : 0.0;\n" +
                         maskLine()
                 else ->
                     "                jobject cpp_p$i = nullptr;\n"
@@ -523,23 +526,23 @@ $cleanups
                 // global reference of its own (released after the op). An `@RDMA` enum crosses
                 // as its entry name and is rebuilt here.
                 "                jobject cpp_p$i = nullptr;\n" +
-                    "                if (${notUndef()}count > $i && args[$i].isObject() && args[$i].asObject(r).hasNativeState(r)) {\n" +
-                    "                    auto argObj_$i = args[$i].asObject(r);\n" +
+                    "                if (${notUndef()}count > $wire && args[$wire].isObject() && args[$wire].asObject(r).hasNativeState(r)) {\n" +
+                    "                    auto argObj_$i = args[$wire].asObject(r);\n" +
                     "                    auto argState_$i = std::static_pointer_cast<RdmaObjectNativeState>(argObj_$i.getNativeState(r));\n" +
                     "                    if (argState_$i && argState_$i->getObject()) cpp_p$i = e->NewGlobalRef(argState_$i->getObject());\n" +
-                    "                } else if (${notUndef()}count > $i && args[$i].isString()) {\n" +
-                    "                    jobject enum_$i = rdmaBoxEnumValue(e, r, args[$i], \"${p.fqn}\");\n" +
+                    "                } else if (${notUndef()}count > $wire && args[$wire].isString()) {\n" +
+                    "                    jobject enum_$i = rdmaBoxEnumValue(e, r, args[$wire], \"${p.fqn}\");\n" +
                     "                    if (enum_$i) { cpp_p$i = e->NewGlobalRef(enum_$i); e->DeleteLocalRef(enum_$i); }\n" +
                     "                }\n" +
                     maskLine()
             is Param.Content, is Param.Callback ->
-                "                jlong cpp_p$i = count > $i && ${notUndef()}args[$i].isNumber() ? (jlong)args[$i].getNumber() : 0;\n" +
+                "                jlong cpp_p$i = count > $wire && ${notUndef()}args[$wire].isNumber() ? (jlong)args[$wire].getNumber() : 0;\n" +
                     maskLine()
             is Param.ListVal, is Param.ListHandle -> {
                 val elemType = if (p is Param.ListVal) p.elemFqn else "rdma.BlockId" // block ids are plain JS numbers
                 "                jobject cpp_p$i = nullptr;\n" +
-                    "                if (${notUndef()}count > $i && args[$i].isObject()) {\n" +
-                    "                    auto listObj_$i = args[$i].asObject(r);\n" +
+                    "                if (${notUndef()}count > $wire && args[$wire].isObject()) {\n" +
+                    "                    auto listObj_$i = args[$wire].asObject(r);\n" +
                     "                    // materializeArray returns a local reference; the UI-thread op needs a\n" +
                     "                    // global one (released after the op).\n" +
                     "                    jobject local_$i = materializeArray(e, r, jvm, listObj_$i, \"$elemType\");\n" +

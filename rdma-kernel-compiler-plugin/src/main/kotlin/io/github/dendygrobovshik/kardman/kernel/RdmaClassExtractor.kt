@@ -137,11 +137,19 @@ object RdmaClassExtractor {
             }
             .map { fn ->
                 val isOpen = fn.modality == Modality.OPEN && fn.overriddenSymbols.isEmpty()
+                val compose = if (fn.hasAnnotation(FqName("androidx.compose.runtime.Composable"))) {
+                    val base = File((cls.parent as? IrFile)?.fileEntry?.name.orEmpty()).nameWithoutExtension
+                    RdmaFunctionExtractor.describe(fn, sourceText).copy(
+                        facadeClass = "$packageName.${base}Kt",
+                        receiverClass = qualifiedName,
+                    )
+                } else null
                 val defaults = RdmaDefaultSupport.defaultValuesFromDecl(sourceText ?: "", fn.startOffset, fn.endOffset, "fun ")
                 MethodInfo(
                     name = fn.name.asString(),
                     returnType = fn.returnType.toTypeName(),
-                    parameters = fn.valueParams().mapIndexed { i, p -> p.toParameterInfo(sourceText, defaults[i]) },
+                    parameters = fn.valueParams().filterNot { compose != null && it.name.asString().startsWith("$") }
+                        .mapIndexed { i, p -> p.toParameterInfo(sourceText, defaults[i]) },
                     nullableReturn = fn.returnType.isNullable(),
                     isOpen = isOpen,
                     isSuspend = fn.isSuspend,
@@ -152,6 +160,7 @@ object RdmaClassExtractor {
                     mapValueType = fn.returnType.mapValueType(),
                     vtableId = -1,
                     returnFunctionType = fn.returnType.functionTypeRef(),
+                    composable = compose,
                 )
             }
             .let { list ->

@@ -77,9 +77,9 @@ as polyfills: supported widget parameters include callbacks/content, and results
 `Unit` or supported bridge values, excluding function-typed results. Compose APIs outside
 the guest allowlist remain native anchors. A composable's `floor` follows these anchors
 and the host's bridge capabilities rather than its annotation alone.
-Eligible classes use whole-class replacement, including suspend methods. Existing native
-callers require slots in their baked binary; compiling with a new SDK cannot retrofit
-those slots. Unsupported shapes need an app update.
+Eligible classes use whole-class replacement, including suspend and final composable
+methods. Existing native callers require slots in their baked binary; compiling with
+a new SDK cannot retrofit those slots. Unsupported shapes need an app update.
 See [hotfix_and_releases.md](hotfix_and_releases.md#what-a-hotfix-can-change).
 
 ## Threads

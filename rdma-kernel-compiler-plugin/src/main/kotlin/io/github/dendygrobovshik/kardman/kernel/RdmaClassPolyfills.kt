@@ -22,6 +22,7 @@ import io.github.dendygrobovshik.kardman.types.RdmaClassPolyfill
 import io.github.dendygrobovshik.kardman.types.RdmaDeclaration
 import io.github.dendygrobovshik.kardman.types.RdmaEnumInfo
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
+import io.github.dendygrobovshik.kardman.types.withWidgetReceiver
 
 /** Maps the Kotlin/JS class stored in an F or R bundle onto the same ABI as a native proxy. */
 internal object RdmaClassPolyfills {
@@ -80,6 +81,9 @@ internal object RdmaClassPolyfills {
             val key = RdmaBridgeNames.staticMember(name, property.name)
             appendLine("    global.$obj[\"$key\"] = { `$name`.`${property.name}` }")
         }
+        for (widget in (api.methods + api.internalMethods).mapNotNull { it.composable?.withWidgetReceiver() }) {
+            append(RdmaComposablePolyfills.registration(widget, RdmaComposablePolyfills.methodReference(widget), api.nativeReplacement))
+        }
         appendLine("    run {")
         appendLine("        val proto = `$name`::class.js.asDynamic().prototype")
         appendLine("        proto[\"${RdmaClassAbi.TYPE_PROPERTY}\"] = \"${api.qualifiedName}\"")
@@ -93,6 +97,7 @@ internal object RdmaClassPolyfills {
             }
         }
         for (method in (api.methods + api.internalMethods).filterNot { it.name in anyMethods }) {
+            if (method.composable != null) continue
             if (method.isSuspend) {
                 append(RdmaSuspendPolyfills.methodRegistration(api, method, name, obj, self))
                 continue

@@ -57,6 +57,22 @@ fun ComposableReplacementLeaf(label: String) {
 @RDMA class ComposableProbeValue(val value: Int)
 @RDMA @Composable fun replacementComposableObject(): ComposableProbeValue = ComposableProbeValue(1)
 
+@RDMA
+class ComposableReplacementCard(val seed: Int) {
+    private var count = seed
+
+    fun increment() { count++ }
+
+    @Composable
+    fun label(extra: Int = seed): String = remember(extra) { "composable-card-native-v1:${count + extra}" }
+
+    @Composable
+    fun render(tag: String) {
+        val label = label()
+        SideEffect { recordComposableProbe("card:$tag:$label") }
+    }
+}
+
 @RDMA @Composable
 fun ReplacementComposableView(tag: String, seed: Int, onState: (Int) -> Unit, actions: List<() -> Unit>, content: @Composable (Int) -> Unit) {
     val remembered = remember(tag) { recordComposableProbe("view-remember:$tag"); RememberedComposableSeed(seed + 1) }
@@ -122,6 +138,9 @@ fun NativeComposableSkipProbe() {
 @RDMA @Composable
 fun NativeComposableReplacementProbe() {
     NativeComposableSkipProbe()
+    val card = remember { ComposableReplacementCard(20).also { it.increment() } }
+    check(card.label() == "composable-card-js-v2:41") { "native class composable result/default" }
+    card.render("native")
     var tag by remember { mutableStateOf("native-a") }
     var seed by remember { mutableIntStateOf(10) }
     var shown by remember { mutableStateOf(true) }
@@ -146,6 +165,7 @@ fun NativeComposableReplacementProbe() {
         suspend fun await(event: String) = withTimeout(5000) { while (composableProbeCount(event) == 0) delay(10) }
         try {
             await("native-content:native-a:111")
+            await("card:native:composable-card-js-v2:41")
             await("leaf:native-a:111")
             await("native-callback:native-a:111")
             await("native-action:native-a")

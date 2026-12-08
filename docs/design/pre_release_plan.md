@@ -21,8 +21,9 @@ the proposed work queue.
 The backlog and audit in [runtime_rework.md](runtime_rework.md) retain historical
 context; an old unchecked item there is not evidence that the issue still exists.
 
-**Current focus:** Composable methods of `@RDMA` classes (stage 2.1).
-**Verified:** state-write ordering and recomposition on Android and iOS (stage 1).
+**Current focus:** widget Map and nullable primitive arguments (stage 2.2).
+**Verified:** state-write ordering and recomposition (stage 1) and Composable class
+methods (stage 2.1) on Android and iOS.
 **Paused:** direct Flow/StateFlow and presentation creation.
 
 ## Destination
@@ -63,7 +64,7 @@ must not be taken as a completed activation contract for whole-class replacement
 | Package globals and distinct synthetic bridge names | Collision and arriving-replacement fixtures exist. |
 | Ordinary Unit callbacks are synchronous; suspend native → Hermes dispatch works | Android/iOS coverage; cancellation forwards without joining remote `finally`. |
 | Eligible whole-class replacement and retained R across kernel modules | Restricted class subset; session reset is still pending. |
-| Top-level Composable dynamic implementations, Unit and value results | Native/plugin callers, remember, effects, recomposition and skipping have platform probes. Class methods remain open. |
+| Composable dynamic implementations, Unit and value results | Native/plugin probes cover functions and eligible final methods, own state, remember, effects, recomposition and skipping. |
 | Shared typed compilation for plugins and all F/R | `e184495`; 276 JVM/compiler/release tests. Native platform probes cover the selected cases, not a complete store-delivery rehearsal. |
 
 ## Execution order
@@ -87,18 +88,20 @@ waits for recomposition. See [the state contract](../internals/compose_protocol.
 
 ### Stage 2 work items, taken one at a time
 
-1. Support Unit/value Composable methods through the shared machinery, retaining
-   whole-class placement and its current eligibility restrictions. Exercise unchanged
-   native and plugin callers, own fields, remember, effects and skipping.
+1. Verified Unit/value Composable methods on Android and iOS. The same V1 plugin HBC
+   works with the V1 host and dynamic F, and with V2 baked in the host. Both native
+   and plugin callers see the new body, access the receiver's state, and can omit
+   a newly appended defaulted parameter. JVM checks also exercise the retained R.
 2. Close the agreed widget Map and nullable primitive gaps; recheck the supported
    callback/content shapes and error diagnostics.
 3. Collection spot checks passed on Android and iOS during stage 1. The stand verified
    exact entry removal with duplicate map values, equality/hash interoperability, paired
    entries and recomposition from a nested state-backed sublist. Keep the batched
    iteration path and isolate any remaining failing case before changing it.
-4. Check component registration/replacement and lifetime. The reported
-   `TypeError: undefined is not a function` still needs a matching reproducer; a successful
-   stand call is not proof that the reported case is resolved.
+4. The iOS component registry fixture passed registration, replacement, rollback,
+   unregistration and wrong-arity checks. Ordinary registration rendered on Android
+   and iOS. The reported `TypeError: undefined is not a function` still needs a matching
+   reproducer.
 5. Design changes to existing default expressions separately. An old native `$default`
    may evaluate the old expression, including side effects, before dispatch. Appending
    trailing defaults and changing an existing expression are different scenarios.
@@ -151,5 +154,5 @@ app; production store deployment is a separate deliverable, not an incidental ru
 - Direct Flow/StateFlow and presentation work remain paused as specified above. The
   separate application being rewritten on Kardman remains out of scope.
 
-**Immediate next action:** implement and test Composable class methods on the existing
-whole-class replacement path.
+**Immediate next action:** share ordinary Map and nullable primitive conversion with the
+widget bridge and verify explicit nulls and omitted defaults.

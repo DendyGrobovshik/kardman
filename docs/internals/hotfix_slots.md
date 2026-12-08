@@ -69,9 +69,9 @@ module's package by the kernel Gradle plugin (`RdmaSlots.kt`; the native actuals
   `RdmaException`.
 
 Slotted today: top-level ordinary and suspend `@RDMA` functions without function-typed
-parameters/results, and top-level `@Composable @RDMA` functions with supported widget
-parameters and no function-typed result. A composable may return `Unit` or a supported
-bridge value.
+parameters/results, and `@Composable @RDMA` functions and eligible class methods with
+supported widget parameters and no function-typed result. A composable may return `Unit`
+or a supported bridge value.
 
 A suspend slot tail-calls an asynchronous runtime helper. The calling coroutine suspends,
 its thread is released, and its continuation resumes on its dispatcher after JS finishes.
@@ -108,6 +108,12 @@ existing JS value holders. Composer operations and native composable content exe
 on the UI thread through the rendezvous. Ordinary native callbacks keep the existing
 general callback thread contract. The Composer proxy is reused within a nested call;
 Android roots its native Composer with a global JNI reference while UI work uses it.
+For a replaced class, the instance and its fields live in Hermes. The native method
+slot unwraps its receiver before calling the typed body with the active Composer.
+The native slot puts the receiver at the end of the argument array and the plugin
+widget entry takes it first. This keeps the receiver available to old callers when a
+release appends a defaulted parameter. The slot uses unknown change flags if the
+old and new argument counts differ.
 F initializes its own bridge helpers and `Composer.Empty` before any plugin registration.
 The guest restrictions on native type identity (`is`/`as`, reified checks and enum
 operations) also apply to materialized bodies; native proxies do not become JS instances.

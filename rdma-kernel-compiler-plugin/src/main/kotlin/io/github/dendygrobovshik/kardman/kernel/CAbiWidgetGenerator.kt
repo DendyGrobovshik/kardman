@@ -19,6 +19,8 @@ import io.github.dendygrobovshik.kardman.types.RdmaBridgeNames
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaType
 import io.github.dendygrobovshik.kardman.types.RdmaTypeRef
+import io.github.dendygrobovshik.kardman.types.widgetWireIndex
+import io.github.dendygrobovshik.kardman.types.widgetWireName
 import java.io.OutputStream
 
 /**
@@ -161,7 +163,7 @@ import kotlinx.cinterop.toKString
 
 """)
         // Defaults use the original package scope; types in the generated signatures use FQNs.
-        val pkg = widgets.first().qualifiedName.substringBeforeLast('.', "")
+        val pkg = widgets.first().kotlinPackage
         if (pkg.isNotEmpty()) out.write("import $pkg.*\n")
         val refFqns = widgets
             .flatMap { classify(it) }
@@ -214,7 +216,9 @@ import kotlinx.cinterop.toKString
         appendLine("@Composable")
         appendLine("@NonRestartableComposable")
         appendLine("fun ${CAbi.widget(moduleId, fn)}_widget(${rawSignature(params)}): ${RdmaComposablePolyfills.type(fn.returnType)} {")
-        params.forEachIndexed { i, p ->
+        val indices = if (fn.receiverClass == null) params.indices.toList() else listOf(params.lastIndex) + (0 until params.lastIndex)
+        for (i in indices) {
+            val p = params[i]
             val raw = RdmaDefaultSupport.raw(i)
             val converted = when (p) {
                 is Param.Content -> when (p.arity) {
@@ -233,7 +237,7 @@ import kotlinx.cinterop.toKString
                 is Param.ListVal -> "$raw.obj<List<${refKotlinType(p.elemType)}>>()"
                 else -> convertExpr(p, raw)
             }
-            val default = p.defaultValue?.let(RdmaDefaultSupport::rewriteThis)
+            val default = p.defaultValue?.let(fn::widgetDefault)
             // Definite assignment preserves the expected type of a composable default lambda.
             appendLine("    val ${p.name}: ${resolvedType(p)}")
             if (p.hasDefault && default != null) {
@@ -244,7 +248,8 @@ import kotlinx.cinterop.toKString
                 appendLine("    }")
             } else appendLine("    ${p.name} = $converted")
         }
-        appendLine("    return ${fn.qualifiedName}(${params.joinToString { "${it.name} = ${it.name}" }})")
+        val arguments = if (fn.receiverClass == null) params else params.dropLast(1)
+        appendLine("    return ${fn.widgetTarget}(${arguments.joinToString { "${it.name} = ${it.name}" }})")
         appendLine("}")
     }
 
@@ -371,7 +376,7 @@ void* materializeList(jsi::Runtime& rt, jsi::Object& jsObj, const std::string& e
 
 void installRdmaWidgetBridge(jsi::Runtime& rt, jsi::Object& rdma) {
 """)
-        for ((index, group) in widgets.groupBy { it.qualifiedName.substringBeforeLast('.', "") }.entries.withIndex()) {
+        for ((index, group) in widgets.groupBy { it.kotlinPackage }.entries.withIndex()) {
             val target = "pkg$index"
             out.write("    auto $target = rdmaPackageObject(rt, \"${RdmaBridgeNames.packageObject(group.key)}\");\n")
             for (fn in group.value) out.write(hostFunction(fn, target))
@@ -387,10 +392,10 @@ $nsClose} // namespace rdma
     private fun hostFunction(fn: RdmaFunctionInfo, target: String): String {
         val params = classify(fn)
         val hasDefaults = params.any { it.hasDefault }
-        val jsName = RdmaBridgeNames.widget(fn.name)
+        val jsName = fn.widgetWireName
         val cName = CAbi.widget(moduleId, fn)
         val arity = params.size
-        val extractions = params.mapIndexed { i, p -> extraction(i, p) }.joinToString("")
+        val extractions = params.mapIndexed { i, p -> extraction(i, fn.widgetWireIndex(i), p) }.joinToString("")
         val captures = params.mapIndexed { i, p -> captureExpr(i, p) }.joinToString(", ")
         val captureList = buildString {
             if (captures.isNotEmpty()) append(captures)
@@ -414,7 +419,7 @@ $nsClose} // namespace rdma
         auto fn = jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, "$jsName"), $arity,
             [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* argv, size_t count) -> jsi::Value {
-                const RdmaHostArgs args(r, argv, count, ${params.indexOfLast { !it.hasDefault } + 1});
+                const RdmaHostArgs args(r, argv, count, ${fn.requiredWidgetArguments});
 ${if (hasDefaults) "                int32_t mask = 0;\n" else ""}$extractions
                 RdmaResult result = rdmaCallUi([$captureList]() -> RdmaResult {
                     ${if (fn.returnType.type is RdmaType.UnitType) "" else "void* returned = "}$cName($callArgs);
@@ -448,29 +453,29 @@ $ownedCleanups                if (result.kind == RdmaResultKind::Error) return r
         is Param.ListVal, is Param.ListHandle -> "cpp_p$i"
     }
 
-    private fun extraction(i: Int, p: Param): String {
+    private fun extraction(i: Int, wire: Int, p: Param): String {
         val guarded = p.hasDefault
-        fun maskLine() = if (guarded) "                if (args[$i].isUndefined()) mask |= (1 << $i);\n" else ""
-        fun notUndef() = if (guarded) "!args[$i].isUndefined() && " else ""
+        fun maskLine() = if (guarded) "                if (args[$wire].isUndefined()) mask |= (1 << $i);\n" else ""
+        fun notUndef() = if (guarded) "!args[$wire].isUndefined() && " else ""
         return when (p) {
             is Param.Value -> when (p.jvmType) {
                 "kotlin.String" ->
-                    "                std::string cpp_p$i = count > $i && ${notUndef()}args[$i].isString() ? args[$i].getString(r).utf8(r) : std::string();\n" +
-                        (if (p.nullableString) "                bool null_p$i = count > $i && args[$i].isNull();\n" else "") +
+                    "                std::string cpp_p$i = count > $wire && ${notUndef()}args[$wire].isString() ? args[$wire].getString(r).utf8(r) : std::string();\n" +
+                        (if (p.nullableString) "                bool null_p$i = count > $wire && args[$wire].isNull();\n" else "") +
                         maskLine()
                 "kotlin.Int" ->
-                    "                int32_t cpp_p$i = count > $i && ${notUndef()}args[$i].isNumber() ? (int32_t)args[$i].getNumber() : 0;\n" +
+                    "                int32_t cpp_p$i = count > $wire && ${notUndef()}args[$wire].isNumber() ? (int32_t)args[$wire].getNumber() : 0;\n" +
                         maskLine()
                 "kotlin.Long" ->
                     // A plugin Long is a Kotlin/JS object (low, high), never a JS number.
                     "                int64_t cpp_p$i = 0;\n" +
-                        "                if (${notUndef()}count > $i && !args[$i].isUndefined() && !args[$i].isNull()) cpp_p$i = (int64_t)rdmaCheckedJLong(r, args[$i]);\n" +
+                        "                if (${notUndef()}count > $wire && !args[$wire].isUndefined() && !args[$wire].isNull()) cpp_p$i = (int64_t)rdmaCheckedJLong(r, args[$wire]);\n" +
                         maskLine()
                 "kotlin.Boolean" ->
-                    "                bool cpp_p$i = count > $i && ${notUndef()}args[$i].isBool() ? args[$i].getBool() : false;\n" +
+                    "                bool cpp_p$i = count > $wire && ${notUndef()}args[$wire].isBool() ? args[$wire].getBool() : false;\n" +
                         maskLine()
                 "kotlin.Double", "kotlin.Float" ->
-                    "                double cpp_p$i = count > $i && ${notUndef()}args[$i].isNumber() ? args[$i].getNumber() : 0.0;\n" +
+                    "                double cpp_p$i = count > $wire && ${notUndef()}args[$wire].isNumber() ? args[$wire].getNumber() : 0.0;\n" +
                         maskLine()
                 else ->
                     "                void* cpp_p$i = nullptr;\n"
@@ -480,25 +485,25 @@ $ownedCleanups                if (result.kind == RdmaResultKind::Error) return r
                 // disposed after the call.
                 "                void* cpp_p$i = nullptr;\n" +
                     "                bool owned_p$i = false;\n" +
-                    "                if (${notUndef()}count > $i && args[$i].isObject() && args[$i].asObject(r).hasNativeState(r)) {\n" +
-                    "                    auto argObj_$i = args[$i].asObject(r);\n" +
+                    "                if (${notUndef()}count > $wire && args[$wire].isObject() && args[$wire].asObject(r).hasNativeState(r)) {\n" +
+                    "                    auto argObj_$i = args[$wire].asObject(r);\n" +
                     "                    auto argState_$i = std::static_pointer_cast<RdmaObjectNativeStateCAbi>(argObj_$i.getNativeState(r));\n" +
                     "                    if (argState_$i) cpp_p$i = argState_$i->handle();\n" +
-                    "                } else if (${notUndef()}count > $i && args[$i].isString()) {\n" +
-                    "                    std::string name_$i = args[$i].getString(r).utf8(r);\n" +
+                    "                } else if (${notUndef()}count > $wire && args[$wire].isString()) {\n" +
+                    "                    std::string name_$i = args[$wire].getString(r).utf8(r);\n" +
                     "                    cpp_p$i = rdma_enumValueOfHandle(\"${p.fqn}\", name_$i.c_str());\n" +
                     "                    if (!cpp_p$i) throw jsi::JSError(r, \"no entry '\" + name_$i + \"' in ${p.fqn}\");\n" +
                     "                    owned_p$i = true;\n" +
                     "                }\n" +
                     maskLine()
             is Param.Content, is Param.Callback ->
-                "                int64_t cpp_p$i = count > $i && ${notUndef()}args[$i].isNumber() ? (int64_t)args[$i].getNumber() : 0;\n" +
+                "                int64_t cpp_p$i = count > $wire && ${notUndef()}args[$wire].isNumber() ? (int64_t)args[$wire].getNumber() : 0;\n" +
                     maskLine()
             is Param.ListVal, is Param.ListHandle -> {
                 val elemType = if (p is Param.ListVal) elemTypeFqn(p.elemType) else "rdma.BlockId" // block ids are plain JS numbers
                 "                void* cpp_p$i = nullptr;\n" +
-                    "                if (${notUndef()}count > $i && args[$i].isObject()) {\n" +
-                    "                    auto listObj_$i = args[$i].asObject(r);\n" +
+                    "                if (${notUndef()}count > $wire && args[$wire].isObject()) {\n" +
+                    "                    auto listObj_$i = args[$wire].asObject(r);\n" +
                     "                    cpp_p$i = materializeList(r, listObj_$i, \"$elemType\");\n" +
                     "                }\n" +
                     maskLine()

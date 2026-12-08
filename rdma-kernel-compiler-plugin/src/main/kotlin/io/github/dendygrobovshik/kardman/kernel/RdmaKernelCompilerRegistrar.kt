@@ -16,7 +16,10 @@
 package io.github.dendygrobovshik.kardman.kernel
 
 import io.github.dendygrobovshik.kardman.types.RdmaAnalysis
+import io.github.dendygrobovshik.kardman.types.RdmaClassInfo
+import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaManifest
+import io.github.dendygrobovshik.kardman.types.withWidgetReceiver
 import kotlinx.serialization.json.Json
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
@@ -118,7 +121,7 @@ class CAbiGlueGenerationExtension(private val modules: List<CAbiGlueModule>) : I
             val file = File(m.apiJson)
             if (!file.exists()) continue
             val api = Json { ignoreUnknownKeys = true }.decodeFromString(RdmaManifest.serializer(), file.readText())
-            val widgets = api.functions.filter { it.composable }
+            val widgets = widgetsIn(api.functions, api.classes)
             CAbiWidgetIrGenerator(pluginContext, moduleFragment, m.moduleId, m.kernelPackage).generate(widgets)
         }
     }
@@ -182,7 +185,8 @@ class RdmaKernelGenerationExtension(
 
         val isCapi = backend == "capi"
 
-        val widgets = functions.filter { it.composable }
+        val widgets = widgetsIn(functions, classInfos)
+        val ordinaryClasses = classInfos.map { cls -> cls.copy(methods = cls.methods.filter { it.composable == null }) }
         val pkg = kernelPackage ?: "com.example.kernel"
         val modId = moduleId ?: ""
         // The Composer proxy is part of the base protocol and does not depend on any
@@ -250,25 +254,25 @@ class RdmaKernelGenerationExtension(
             kotlinOutputDir?.let { dir ->
                 CAbiKotlinGenerator(modId, pkg) { fileName, _ ->
                     File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
-                }.generate(classInfos, functions, enums)
+                }.generate(ordinaryClasses, functions, enums)
             }
             cppOutputDir?.let { dir ->
                 CAbiCppGenerator(modId) { fileName, _ ->
                     File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
-                }.generate(classInfos, functions, enums)
+                }.generate(ordinaryClasses, functions, enums)
             }
         } else {
             cppOutputDir?.let { dir ->
                 CppGenerator(modId, pkg) { fileName, _ ->
                     File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
-                }.generate(classInfos, functions, enums)
+                }.generate(ordinaryClasses, functions, enums)
             }
             // JVM-side async bridge wrappers for @RDMA suspend functions/methods,
             // compiled into the app (the widget-kotlin dir is added as an app source dir).
             kotlinOutputDir?.let { dir ->
                 RdmaSuspendBridgeGenerator(pkg, modId) { fileName, _ ->
                     File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
-                }.generate(classInfos, functions)
+                }.generate(ordinaryClasses, functions)
             }
             // JVM-side default-parameter wrappers, compiled into the app: the C++ JNI bridge
             // computes a bitmask of omitted trailing parameters and calls these wrappers, which
@@ -276,7 +280,7 @@ class RdmaKernelGenerationExtension(
             kotlinOutputDir?.let { dir ->
                 RdmaDefaultWrapperGenerator(pkg, modId) { fileName, _ ->
                     File(dir, fileName).also { it.parentFile.mkdirs() }.outputStream()
-                }.generate(classInfos, functions)
+                }.generate(ordinaryClasses, functions)
             }
         }
 
@@ -310,7 +314,14 @@ class RdmaKernelGenerationExtension(
             }
         }
 
-        // Hotfix dispatch slots for top-level @RDMA functions (docs/design/runtime_rework.md §6).
-        RdmaSlotTransformer(pluginContext, pkg).transform(moduleFragment, functions)
+        val classWidgets = classInfos.filter { it.nativeReplacement }.flatMap { cls ->
+            (cls.methods + cls.internalMethods).mapNotNull { it.composable?.withWidgetReceiver() }
+        }
+        RdmaSlotTransformer(pluginContext, pkg).transform(moduleFragment, functions + classWidgets)
     }
 }
+
+private fun widgetsIn(functions: List<RdmaFunctionInfo>, classes: List<RdmaClassInfo>) =
+    functions.filter { it.composable } + classes.flatMap { cls ->
+        cls.methods.mapNotNull { it.composable?.withWidgetReceiver() }
+    }

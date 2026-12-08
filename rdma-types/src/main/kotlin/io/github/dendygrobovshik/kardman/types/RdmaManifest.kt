@@ -69,6 +69,7 @@ data class MethodInfo(
     val vtableId: Int = -1,
     /** The full return type when the method returns a lambda (`returnType` is then `kotlin.FunctionN`). */
     val returnFunctionType: RdmaTypeRef? = null,
+    val composable: RdmaFunctionInfo? = null,
 )
 
 @Serializable
@@ -115,7 +116,24 @@ data class RdmaFunctionInfo(
     val parameters: List<RdmaParameterInfo>,
     val returnType: RdmaTypeRef,
     val suspend: Boolean = false,
+    val receiverClass: String? = null,
 )
+
+/** The normalized slot appends the receiver after value arguments, as in the changed masks. */
+fun RdmaFunctionInfo.withWidgetReceiver(): RdmaFunctionInfo {
+    val receiver = receiverClass ?: return this
+    var name = "rdmaReceiver"
+    while (parameters.any { it.name == name }) name += "_"
+    return copy(parameters = parameters + RdmaParameterInfo(name, RdmaTypeRef(RdmaType.Ref(receiver))))
+}
+
+val RdmaFunctionInfo.widgetWireName: String
+    get() = receiverClass?.let { RdmaBridgeNames.widgetMethod(it.substringAfterLast('.'), name) }
+        ?: RdmaBridgeNames.widget(name)
+
+/** Guest calls put the receiver first, so appending defaulted parameters preserves the wire ABI. */
+fun RdmaFunctionInfo.widgetWireIndex(index: Int): Int =
+    if (receiverClass == null) index else if (index == parameters.lastIndex) 0 else index + 1
 
 /**
  * A public `@RDMA enum class` in the kernel. Entries cross the boundary as their

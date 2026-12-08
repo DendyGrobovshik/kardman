@@ -29,6 +29,7 @@ import io.github.dendygrobovshik.kardman.types.RdmaPolyfillCallable
 import io.github.dendygrobovshik.kardman.types.RdmaSourceRange
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolKind
 import io.github.dendygrobovshik.kardman.types.RdmaSymbolSources
+import io.github.dendygrobovshik.kardman.types.widgetWireName
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 
@@ -251,6 +252,8 @@ object RdmaPolyfillMaterializer {
                 val members = sources.mapNotNull { it.export }.flatMap { export ->
                     val obj = RdmaBridgeNames.packageObject(packageOf(export.target))
                     val name = export.target.substringAfterLast('.')
+                    val classApi = export.classShape?.api
+                    val classWidgets = classApi?.let { (it.methods + it.internalMethods).mapNotNull { member -> member.composable } }.orEmpty()
                     val keys = when {
                         export.classShape?.enumApi != null -> listOf(RdmaBridgeNames.enumOrdinal(name), RdmaBridgeNames.enumValueOf(name))
                         export.classShape != null -> listOf(RdmaBridgeNames.factory(name)) +
@@ -263,6 +266,8 @@ object RdmaPolyfillMaterializer {
                             key == RdmaBridgeNames.factory(name)) RdmaClassAbi.constructorSlot(export.target)
                         else export.target.takeIf { export.slot }
                         Triple(obj, key, slot)
+                    } + classWidgets.map { widget ->
+                        Triple(obj, widget.widgetWireName, widget.qualifiedName.takeIf { classApi?.nativeReplacement == true })
                     }
                 }
                 val token = RdmaContentHasher.sha256(files.joinToString("\u0000") { it.content })

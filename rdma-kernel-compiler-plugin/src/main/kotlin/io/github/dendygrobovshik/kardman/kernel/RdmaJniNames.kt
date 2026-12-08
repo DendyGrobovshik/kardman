@@ -22,7 +22,19 @@ import io.github.dendygrobovshik.kardman.types.RdmaEnumInfo
 import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import java.io.OutputStream
 
-internal val RdmaFunctionInfo.kotlinPackage: String get() = qualifiedName.substringBeforeLast('.', "")
+internal val RdmaFunctionInfo.kotlinPackage: String get() =
+    (receiverClass ?: qualifiedName).substringBeforeLast('.', "")
+
+internal val RdmaFunctionInfo.widgetTarget: String get() =
+    if (receiverClass == null) qualifiedName else "${parameters.last().name}.`$name`"
+
+internal fun RdmaFunctionInfo.widgetDefault(source: String): String =
+    if (receiverClass == null) RdmaDefaultSupport.rewriteThis(source)
+    else "with(${parameters.last().name}) { $source }"
+
+internal val RdmaFunctionInfo.requiredWidgetArguments: Int get() =
+    if (receiverClass == null) parameters.indexOfLast { !it.hasDefault } + 1
+    else parameters.dropLast(1).indexOfLast { !it.hasDefault } + 2
 internal fun jniId(fqn: String): String =
     RdmaBridgeNames.nativeId(fqn.substringBeforeLast('.', ""), fqn.substringAfterLast('.'))
 

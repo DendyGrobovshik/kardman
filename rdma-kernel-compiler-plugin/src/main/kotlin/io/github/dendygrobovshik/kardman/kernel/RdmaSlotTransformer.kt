@@ -26,10 +26,12 @@ import org.jetbrains.kotlin.ir.builders.irAs
 import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irBlockBody
 import org.jetbrains.kotlin.ir.builders.irCall
+import org.jetbrains.kotlin.ir.builders.irFalse
 import org.jetbrains.kotlin.ir.builders.irGet
 import org.jetbrains.kotlin.ir.builders.irGetField
 import org.jetbrains.kotlin.ir.builders.irCallConstructor
 import org.jetbrains.kotlin.ir.builders.irIfThen
+import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irLong
 import org.jetbrains.kotlin.ir.builders.irNotEquals
 import org.jetbrains.kotlin.ir.builders.irReturn
@@ -38,7 +40,10 @@ import org.jetbrains.kotlin.ir.builders.irTemporary
 import org.jetbrains.kotlin.ir.builders.irUnit
 import org.jetbrains.kotlin.ir.builders.irVararg
 import org.jetbrains.kotlin.ir.declarations.IrFile
+import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrExpression
@@ -88,8 +93,10 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
         if (eligible.isEmpty()) return
         for (file in moduleFragment.files) {
             var index = 0
-            for (fn in file.declarations.filterIsInstance<IrSimpleFunction>()) {
-                if (!fn.hasAnnotation(RDMA_ANNOTATION)) continue
+            val candidates = file.declarations.filterIsInstance<IrSimpleFunction>().filter { it.hasAnnotation(RDMA_ANNOTATION) } +
+                file.declarations.filterIsInstance<IrClass>().filter { it.hasAnnotation(RDMA_ANNOTATION) }
+                    .flatMap { it.declarations.filterIsInstance<IrSimpleFunction>() }
+            for (fn in candidates) {
                 val info = eligible[fn.fqNameWhenAvailable?.asString() ?: continue] ?: continue
                 inject(file, fn, info, cell, when { info.composable -> requireNotNull(topLevel("rdmaComposableSlotInvoke")); info.suspend -> requireNotNull(topLevel("rdmaSlotInvokeSuspend")); else -> invoke }, handled, index++)
             }
@@ -116,9 +123,17 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
         index: Int,
     ) {
         val body = function.body as? IrBlockBody ?: return
+        val shell = if (info.receiverClass != null) {
+            (function.parent as IrClass).declarations.filterIsInstance<IrField>()
+                .singleOrNull { it.name.asString() == io.github.dendygrobovshik.kardman.types.RdmaClassAbi.BLOCK_FIELD }
+                ?: return
+        } else null
         val ctor = cell.owner.primaryConstructor ?: return
         val blockIdProp = cell.owner.properties.firstOrNull { it.name.asString() == "blockId" } ?: return
-        val params = if (info.composable) function.parameters.filterNot { it.name.asString().startsWith("$") } else function.parameters
+        val params = if (info.composable) {
+            function.parameters.filter { it.kind == IrParameterKind.Regular && !it.name.asString().startsWith("$") } +
+                listOfNotNull(function.parameters.singleOrNull { it.kind == IrParameterKind.DispatchReceiver })
+        } else function.parameters
         if (params.size != info.parameters.size) return // receivers or synthetic params: not a plain top-level call
 
         val builder = DeclarationIrBuilder(pluginContext, function.symbol)
@@ -154,9 +169,15 @@ class RdmaSlotTransformer(private val pluginContext: IrPluginContext, kernelPack
 
         val anyN = pluginContext.irBuiltIns.anyNType
         val unitType = pluginContext.irBuiltIns.unitType
+        val installed = builder.irNotEquals(readBlockId(), builder.irLong(0))
+        val shouldDispatch = if (shell == null) installed else builder.irIfThenElse(
+            pluginContext.irBuiltIns.booleanType, installed,
+            builder.irNotEquals(builder.irGetField(builder.irGet(params.last()), shell), builder.irLong(0)),
+            builder.irFalse(),
+        )
         val prologue = builder.irIfThen(
             unitType,
-            builder.irNotEquals(readBlockId(), builder.irLong(0)),
+            shouldDispatch,
             builder.irBlock {
                 val args = irCall(pluginContext.irBuiltIns.arrayOf).apply {
                     typeArguments[0] = anyN

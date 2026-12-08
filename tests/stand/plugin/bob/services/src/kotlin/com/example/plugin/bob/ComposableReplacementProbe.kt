@@ -36,6 +36,7 @@ import com.example.kernel.internal.services.replacementComposableMap
 import com.example.kernel.internal.services.replacementComposableCallback
 import com.example.kernel.internal.services.replacementComposableItems
 import com.example.kernel.internal.services.replacementComposableObject
+import com.example.kernel.internal.services.ComposableReplacementCard
 import kotlinx.coroutines.*
 
 @Composable private fun ComposableSkipProbe() {
@@ -71,6 +72,9 @@ import kotlinx.coroutines.*
 @Composable fun ComposableReplacementProbe() {
     ComposableSkipProbe()
     NativeComposableReplacementProbe()
+    val card = remember { ComposableReplacementCard(30).also { it.increment() } }
+    check(card.label() == "composable-card-js-v2:61") { "plugin class composable result/default" }
+    card.render("plugin")
     var tag by remember { mutableStateOf("plugin-a") }
     var seed by remember { mutableIntStateOf(10) }
     var shown by remember { mutableStateOf(true) }
@@ -120,6 +124,7 @@ import kotlinx.coroutines.*
             check(composableProbeCount("effect-start:plugin-a") == 1)
             check(composableProbeCount("effect-start:plugin-b") == 1)
             phase = "stable child skipping"
+            await("card:plugin:composable-card-js-v2:61")
             await("stable-finished:plugin")
             println("COMPOSABLE_REPLACEMENT_PLUGIN: OK")
         } catch (error: Throwable) {

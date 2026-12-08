@@ -146,25 +146,36 @@ object RdmaChangelog {
         return result
     }
 
+    fun nativeComposableSlots(analysis: RdmaAnalysis): Set<String> = buildSet {
+        for (declaration in analysis.declarations) {
+            if (declaration.isRdma && declaration.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION &&
+                declaration.composable && declaration.hotfixBlocker == null
+            ) add(declaration.fqn)
+            val api = declaration.classPolyfill?.api?.takeIf { it.nativeReplacement } ?: continue
+            (api.methods + api.internalMethods).mapNotNullTo(this) { it.composable?.qualifiedName }
+        }
+    }
+
     /** Converts a diff between current declarations and a baseline into changelog changes. */
     fun changes(analysis: RdmaAnalysis, baseline: Map<String, String>): List<ChangelogChange> {
         val dirty = RdmaHashDiff.diff(analysis.declarations, baseline)
         if (dirty.isEmpty) return emptyList()
         val declByFqn = analysis.declarations.associateBy { it.fqn }
+        val composeSlots = nativeComposableSlots(analysis)
         val changes = mutableListOf<ChangelogChange>()
         for (fqn in dirty.added.sorted()) {
             val d = declByFqn[fqn]
             changes += ChangelogChange(fqn, ChangelogChangeKind.ADD, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind,
                 nativeClassReplacement = d?.classPolyfill?.api?.nativeReplacement == true,
                 nativeSuspendSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.suspend && d.hotfixBlocker == null,
-                nativeComposableSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.composable && d.hotfixBlocker == null)
+                nativeComposableSlot = fqn in composeSlots)
         }
         for (fqn in dirty.changed.sorted()) {
             val d = declByFqn[fqn]
             changes += ChangelogChange(fqn, ChangelogChangeKind.MODIFY, d?.hash, d?.deprecated == true, d?.isRdma == true, d?.kind,
                 nativeClassReplacement = d?.classPolyfill?.api?.nativeReplacement == true,
                 nativeSuspendSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.suspend && d.hotfixBlocker == null,
-                nativeComposableSlot = d?.isRdma == true && d.kind == io.github.dendygrobovshik.kardman.types.RdmaSymbolKind.TOP_LEVEL_FUNCTION && d.composable && d.hotfixBlocker == null)
+                nativeComposableSlot = fqn in composeSlots)
         }
         for (fqn in dirty.removed.sorted()) changes += ChangelogChange(fqn, ChangelogChangeKind.REMOVE, null)
         return changes

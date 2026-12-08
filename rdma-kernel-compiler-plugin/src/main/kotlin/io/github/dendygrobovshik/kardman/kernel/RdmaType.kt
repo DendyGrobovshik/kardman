@@ -235,6 +235,12 @@ object RdmaTypeValidator {
         }
         classInfo.properties.forEach { p -> checkProperty(p, "$prefix: property '${p.name}'") }
         classInfo.methods.forEach { m ->
+            val widget = m.composable
+            if (widget != null) {
+                errors += validateFunction(widget, isRdmaClass)
+                if (m.isOpen) errors += "$prefix: method '${m.name}': overriding a Composable method from the plugin is not supported"
+                return@forEach
+            }
             if (m.isSuspend && m.isOpen) {
                 errors += "$prefix: method '${m.name}': overriding a suspend method from the plugin is not supported"
             }

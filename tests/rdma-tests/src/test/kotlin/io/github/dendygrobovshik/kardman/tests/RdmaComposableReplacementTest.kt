@@ -241,6 +241,76 @@ class RdmaComposableReplacementTest {
         assertEquals(2, RdmaFloor.minHost(floors, setOf("shop.added")))
     }
 
+    @Test fun `an eligible replacement class exports its composable members in F and R`() {
+        val versions = tmp.newFolder()
+        fun source(value: Int) = """
+            @RDMA class Price(val seed: Int) {
+                private var n = seed
+                fun increment() { n++ }
+                @Composable fun label(extra: Int = seed${if (value == 2) ", bonus: Int = 2" else ""}): String =
+                    remember(extra) { (n + extra + $value${if (value == 2) " + bonus" else ""}).toString() }
+                @Composable fun render() { SideEffect { increment() } }
+            }
+        """.trimIndent()
+        val (old, before) = analyze(source(1))
+        val shape = old.bridgeApi!!.classes.single { it.className == "Price" }
+        val label = shape.methods.single { it.name == "label" }
+        assertEquals("shop.Price", label.composable!!.receiverClass)
+        assertEquals(listOf("extra"), label.composable!!.parameters.map { it.name })
+        assertTrue(shape.nativeReplacement)
+        val first = tmp.newFolder()
+        cli(0, "static-release", before.path, versions.path, first.path)
+        cli(0, "commit-release", first.path, versions.path)
+        val (_, changed) = analyze(source(2))
+        val historyFile = File(versions, "changelog.json")
+        val historyText = historyFile.readText()
+        val history = json.decodeFromString<Changelog>(historyText)
+        assertTrue(history.entries.single().changes.single { it.fqn == "shop.Price.label" }.nativeComposableSlot)
+        historyFile.writeText(json.encodeToString(Changelog.serializer(), history.copy(entries = history.entries.map { entry ->
+            entry.copy(changes = entry.changes.map { change ->
+                if (change.fqn == "shop.Price.label") change.copy(nativeComposableSlot = false) else change
+            })
+        })))
+        assertContains(cli(1, "dynamic-release", changed.path, versions.path, tmp.newFolder().path),
+            "shop.Price.label: native Compose bridge is absent")
+        historyFile.writeText(historyText)
+        val forward = tmp.newFolder()
+        cli(0, "dynamic-release", changed.path, versions.path, forward.path)
+        val f = compile(forward)
+        cli(0, "commit-release", forward.path, versions.path)
+        val (_, removed) = analyze("@RDMA fun current(): Int = 1")
+        val reverse = tmp.newFolder()
+        cli(0, "static-release", removed.path, versions.path, reverse.path)
+        val plan = json.parseToJsonElement(File(reverse, "plan.json").readText()).jsonObject
+        val r = compile(File(plan.getValue("rDir").jsonPrimitive.content))
+        val driver = tmp.newFile("verify-compose-method.js").apply { writeText("""
+            const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
+            for (const file of process.argv.slice(2)) {
+              let composer;
+              const slots=new Map(), api={};
+              const host={setComposerEmpty(v){this.empty=v;},installSlot(n,f){slots.set(n,f);},
+                composableEntry(fn){return (...args)=>fn(args,composer);},sideEffect(id){id();},
+                registerBlock(fn){return fn;}};
+              composer=new Proxy({}, {get(_,key){
+                if(String(key).startsWith('startRestartGroup'))return ()=>composer;
+                if(String(key).startsWith('rememberedValue'))return ()=>host.empty;
+                if(String(key).startsWith('changed')||String(key).startsWith('shouldExecute'))return ()=>true;
+                return ()=>undefined;
+              }});
+              vm.runInNewContext(fs.readFileSync(file,'utf8'),{RDMA:host,RDMA_shop:api});
+              const instance=api.rdmaZnew_Price(7);
+              instance.increment();
+              assert.equal(api.rdmaZwidgetMethod_PriceZslabel(instance),'19');
+              assert.equal(slots.get('shop.Price.label')([4,instance],composer,[0]),'16');
+              api.rdmaZwidgetMethod_PriceZsrender(instance);
+              assert.equal(api.rdmaZwidgetMethod_PriceZslabel(instance,4),'17');
+            }
+        """.trimIndent()) }
+        val proc = ProcessBuilder("node", driver.path, f.path, r.path).redirectErrorStream(true).start()
+        val output = proc.inputStream.bufferedReader().use { it.readText() }
+        assertEquals(0, proc.waitFor(), output)
+    }
+
     @Test fun `merging platforms retains Compose bridge API and refuses different actual bodies`() {
         val (android) = analyze("@RDMA @Composable fun price(n: Int): Int = n + 1")
         val (ios) = analyze("@RDMA @Composable fun price(n: Int): Int = n + 1")

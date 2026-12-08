@@ -40,6 +40,7 @@ object RdmaBridgeNames {
 
     fun factory(cls: String) = PREFIX + "new_" + encode(cls)
     fun widget(name: String) = PREFIX + "widget_" + encode(name)
+    fun widgetMethod(cls: String, method: String) = PREFIX + "widgetMethod_" + pair(cls, method)
     fun async(name: String) = PREFIX + "async_" + encode(name)
     fun asyncMethod(cls: String, method: String) = PREFIX + "asyncMethod_" + pair(cls, method)
     fun staticMember(cls: String, member: String) = PREFIX + "static_" + pair(cls, member)

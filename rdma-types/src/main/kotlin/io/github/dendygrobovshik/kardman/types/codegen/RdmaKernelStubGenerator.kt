@@ -26,6 +26,7 @@ import io.github.dendygrobovshik.kardman.types.RdmaFunctionInfo
 import io.github.dendygrobovshik.kardman.types.RdmaManifest
 import io.github.dendygrobovshik.kardman.types.RdmaType
 import io.github.dendygrobovshik.kardman.types.RdmaTypeRef
+import io.github.dendygrobovshik.kardman.types.widgetWireName
 
 /**
  * Generates the plugin's typed view of the kernel (docs/design/runtime_rework.md §5.0):
@@ -343,6 +344,20 @@ inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} {
             // `Any` members dispatch through `Any` (the proxy prototype implements them).
             if (m.name in anyMembers) continue
             if ("m:" + m.name + "/" + m.parameters.size in inherited) continue
+            val widget = m.composable
+            if (widget != null) {
+                val params = widget.parameters.map { P(it.name, it.type, it.hasDefault, it.composable) }
+                val js = widget.widgetWireName
+                abi += abiSig(js, params.size + 1)
+                val callArgs = listOf("this") + listOf(args(params)).filter { it.isNotEmpty() }
+                val call = "RdmaAbi.$js(${callArgs.joinToString()})"
+                members.append("    @androidx.compose.runtime.Composable\n")
+                members.append("    inline fun ${m.name}(${decls(params, true)}): ${kt(widget.returnType)} {\n")
+                if (widget.returnType.type is RdmaType.UnitType) members.append("        $call\n")
+                else members.append("        return ${fromAbi(call, widget.returnType)}\n")
+                members.append("    }\n")
+                continue
+            }
             val params = m.parameters.map { P(it.name, ref(it), it.hasDefault) }
             val ret = returnRef(m)
             if (m.isSuspend) {

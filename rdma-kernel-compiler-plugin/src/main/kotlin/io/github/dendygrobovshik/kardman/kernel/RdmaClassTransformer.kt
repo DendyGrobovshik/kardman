@@ -146,6 +146,7 @@ internal class RdmaClassTransformer(private val context: IrPluginContext, kernel
 
         for (function in cls.declarations.filterIsInstance<IrSimpleFunction>()) {
             if (function == blockMethod) continue
+            if (function.hasAnnotation(FqName("androidx.compose.runtime.Composable"))) continue
             if (function.visibility != DescriptorVisibilities.PUBLIC && function.visibility != DescriptorVisibilities.INTERNAL) continue
             val functionBody = function.body as? IrBlockBody ?: continue
             val receiver = function.dispatchReceiverParameter ?: continue
