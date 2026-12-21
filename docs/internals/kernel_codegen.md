@@ -22,9 +22,13 @@ The plugin side is [plugin_codegen.md](plugin_codegen.md).
 
 ## Steps
 
+0. **Generate `@Bridge` classes** — before compilation, the kernel Gradle plugin writes
+   `{Name}Bridge` for every `@Bridge` interface into `build/generated/rdma/kotlin/bridges`.
+   The class is ordinary `@RDMA` source; the rest of this pipeline treats it like any other
+   kernel class.
 1. **Extract** — `RdmaClassExtractor` and `RdmaFunctionExtractor` walk the module IR and
    build the model of `:rdma-types`: classes (constructor, properties, methods, companion
-   statics, superclass, `open`), enums, top-level functions; a `@Composable` function is a
+   statics and functions, superclass, `open`), enums, top-level functions; a `@Composable` function is a
    **widget**. A `suspend` function is recorded with its logical result type (the
    `Continuation` parameter stripped). A parameter of a function type records its full
    type (`functionType`).
@@ -54,6 +58,7 @@ Everything goes to `<module>/build/generated/rdma/`:
 | `capi/cpp/`, `capi/kotlin/` | C ABI backend (iOS) |
 | `widget-kotlin/` | Kotlin compiled into the Android app: widget entries, default-parameter wrappers, `suspend` bridges |
 | `kotlin/`, `androidMain/`, `iosMain/` | static files written by the kernel Gradle plugin before compilation: slot cell and vtable declarations |
+| `kotlin/bridges/` | `@RDMA` `{Name}Bridge` classes generated from `@Bridge` interfaces |
 
 ### JNI backend (`backend=jni`, Android)
 

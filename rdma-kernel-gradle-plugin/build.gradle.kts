@@ -25,6 +25,7 @@ version = "1.0"
 dependencies {
     compileOnly(libs.kotlin.gradle.plugin.api)
     implementation(project(":rdma-types"))
+    implementation(project(":rdma-kernel-compiler-plugin"))
 }
 
 gradlePlugin {

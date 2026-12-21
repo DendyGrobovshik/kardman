@@ -42,7 +42,6 @@ import org.jetbrains.kotlin.ir.types.typeOrNull
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.functions
 import org.jetbrains.kotlin.ir.util.hasAnnotation
-import org.jetbrains.kotlin.ir.util.primaryConstructor
 import org.jetbrains.kotlin.ir.util.properties
 import org.jetbrains.kotlin.name.FqName
 import java.io.File
@@ -123,13 +122,13 @@ object RdmaClassExtractor {
         val className = cls.name.asString()
 
         val constructors = buildList {
-            val primary = cls.primaryConstructor ?: return@buildList
+            val primary = cls.rdmaPrimaryConstructor() ?: return@buildList
             val defaults = RdmaDefaultSupport.defaultValuesFromDecl(sourceText ?: "", cls.startOffset, cls.endOffset, "class $className")
             add(ConstructorInfo(primary.valueParams().mapIndexed { i, p -> p.toParameterInfo(sourceText, defaults[i]) }))
         }
 
         val methods = cls.functions
-            .filter { it.visibility == visibility }
+            .filter { it.visibility == visibility && !it.isHostOnly() }
             .filter { it.correspondingPropertySymbol == null }
             .filter { fn ->
                 val n = fn.name.asString()
@@ -196,14 +195,15 @@ object RdmaClassExtractor {
         val isOpen = cls.modality == Modality.OPEN || cls.modality == Modality.ABSTRACT
         return RdmaClassInfo(
             packageName, className, qualifiedName, constructors, methods, properties, extractStatics(cls),
+            staticMethods = extractStaticMethods(cls, sourceText),
             superClass = superClass,
             isOpen = isOpen,
-            nativeReplacement = cls.kind == ClassKind.CLASS && !cls.isData && !cls.isValue &&
+            nativeReplacement = constructors.size == 1 && cls.kind == ClassKind.CLASS && !cls.isData && !cls.isValue &&
                 cls.declarations.filterIsInstance<org.jetbrains.kotlin.ir.declarations.IrConstructor>().size == 1 &&
                 cls.declarations.none { it is IrClass } &&
                 cls.superTypes.all { it.classFqName?.asString() == "kotlin.Any" } &&
                 cls.functions.none { !it.isFakeOverride && it.visibility in setOf(DescriptorVisibilities.PUBLIC, DescriptorVisibilities.INTERNAL) &&
-                    (it.isInline || it.name.asString() in setOf("equals", "hashCode", "toString")) } &&
+                    (it.isHostOnly() || it.isInline || it.name.asString() in setOf("equals", "hashCode", "toString")) } &&
                 cls.properties.none { it.hasAnnotation(FqName("kotlin.jvm.JvmField")) || it.backingField?.hasAnnotation(FqName("kotlin.jvm.JvmField")) == true },
             internalMethods = if (includeInternal) extractClassMembers(cls, sourceText, false, DescriptorVisibilities.INTERNAL).methods else emptyList(),
             internalProperties = if (includeInternal) extractClassMembers(cls, sourceText, false, DescriptorVisibilities.INTERNAL).properties else emptyList(),
@@ -229,6 +229,38 @@ object RdmaClassExtractor {
                     name = prop.name.asString(),
                     type = type.toTypeName(),
                     nullable = type.isNullable(),
+                )
+            }
+            .toList()
+    }
+
+    /** Public companion functions of an `@RDMA` class, callable from plugins as statics. */
+    private fun extractStaticMethods(cls: IrClass, sourceText: String?): List<MethodInfo> {
+        val companion = cls.declarations
+            .filterIsInstance<IrClass>()
+            .firstOrNull { it.isCompanion }
+            ?: return emptyList()
+        return companion.functions
+            .filter { !it.isFakeOverride && it.visibility == DescriptorVisibilities.PUBLIC && !it.isHostOnly() }
+            .filter { it.correspondingPropertySymbol == null }
+            .filter { fn ->
+                val n = fn.name.asString()
+                n !in setOf("equals", "hashCode", "toString") && !n.startsWith("$")
+            }
+            .map { fn ->
+                val defaults = RdmaDefaultSupport.defaultValuesFromDecl(sourceText ?: "", fn.startOffset, fn.endOffset, "fun ")
+                MethodInfo(
+                    name = fn.name.asString(),
+                    returnType = fn.returnType.toTypeName(),
+                    parameters = fn.valueParams().mapIndexed { i, p -> p.toParameterInfo(sourceText, defaults[i]) },
+                    nullableReturn = fn.returnType.isNullable(),
+                    isSuspend = fn.isSuspend,
+                    isList = fn.returnType.isList(),
+                    listElementType = fn.returnType.listElementType(),
+                    isMap = fn.returnType.isMap(),
+                    mapKeyType = fn.returnType.mapKeyType(),
+                    mapValueType = fn.returnType.mapValueType(),
+                    returnFunctionType = fn.returnType.functionTypeRef(),
                 )
             }
             .toList()

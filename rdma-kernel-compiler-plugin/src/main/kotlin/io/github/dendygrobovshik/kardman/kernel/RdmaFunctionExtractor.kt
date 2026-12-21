@@ -44,7 +44,7 @@ object RdmaFunctionExtractor {
             val sourceText = readSource(file)
             for (declaration in file.declarations) {
                 val fn = declaration as? IrSimpleFunction ?: continue
-                if (!fn.hasAnnotation(RDMA_ANNOTATION)) continue
+                if (!fn.hasAnnotation(RDMA_ANNOTATION) || fn.isHostOnly()) continue
                 val qualifiedName = fn.fqNameWhenAvailable?.asString() ?: fn.name.asString()
                 val packageName = fn.fqNameWhenAvailable?.parent()?.asString() ?: ""
                 val fileBase = File(file.fileEntry.name).nameWithoutExtension

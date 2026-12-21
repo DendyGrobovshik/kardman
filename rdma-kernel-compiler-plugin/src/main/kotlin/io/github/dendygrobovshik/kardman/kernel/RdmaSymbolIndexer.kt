@@ -152,14 +152,20 @@ object RdmaSymbolIndexer {
 
     private fun readSource(file: IrFile): String? {
         val name = file.fileEntry.name
-        if (name.replace('\\', '/').contains("/build/generated/")) return null
         val psiText = (file.fileEntry as? PsiIrFileEntry)?.psiFile?.text
-        if (psiText != null) return psiText
-        return try {
+        val text = psiText ?: try {
             File(name).takeIf { it.isFile }?.readText()
         } catch (e: Exception) {
             null
         }
+        // Slot/vtable/C-ABI scaffolding lives under build/generated and is not release API.
+        // `@Bridge` classes are generated there too and must stay in the kernel manifest.
+        if (name.replace('\\', '/').contains("/build/generated/") &&
+            text?.startsWith(RdmaBridgeGenerator.MARKER) != true
+        ) {
+            return null
+        }
+        return text
     }
 
     /** Regular (non-synthetic) value parameters of a callable, in declaration order. */
@@ -186,8 +192,10 @@ object RdmaSymbolIndexer {
         return (type as? IrSimpleType)?.arguments?.any { it.typeOrNull?.let(::containsFunctionType) == true } == true
     }
 
-    private fun constructorParameters(cls: IrClass): List<IrValueParameter> =
-        cls.primaryConstructor?.parameters?.filter { it.kind == IrParameterKind.Regular } ?: emptyList()
+    private fun constructorParameters(cls: IrClass, exportedOnly: Boolean = false): List<IrValueParameter> {
+        val constructor = if (exportedOnly) cls.rdmaPrimaryConstructor() else cls.primaryConstructor
+        return constructor?.parameters?.filter { it.kind == IrParameterKind.Regular } ?: emptyList()
+    }
 
     private fun signatureOf(params: List<IrValueParameter>, sourceText: String?): List<RdmaParameterSignature> =
         params.map { RdmaParameterSignature(it.name.asString(), signatureType(it.type), it.defaultValue != null, defaultValueText(it, sourceText)) }
@@ -303,6 +311,7 @@ object RdmaSymbolIndexer {
     }
 
     private fun isRdmaVisible(decl: IrDeclaration): Boolean {
+        if (decl.isHostOnly()) return false
         if (decl.hasAnnotation(RDMA_ANNOTATION)) return true
         val property = (decl as? IrSimpleFunction)?.correspondingPropertySymbol?.owner
         if (property?.hasAnnotation(RDMA_ANNOTATION) == true) return true
@@ -357,7 +366,7 @@ object RdmaSymbolIndexer {
                     isRdma = selfRdma,
                     sourceRange = RdmaSourceRange(path, start, end),
                     deprecated = decl.hasAnnotation(DEPRECATED_ANNOTATION),
-                    signature = signatureOf(constructorParameters(decl), text),
+                    signature = signatureOf(constructorParameters(decl, exportedOnly = selfRdma), text),
                     emulatable = classNativeRefs(decl).isEmpty(),
                     nativeRefs = classNativeRefs(decl),
                     isObject = decl.kind == ClassKind.OBJECT,
@@ -393,7 +402,7 @@ object RdmaSymbolIndexer {
                         return
                     }
                 }
-                val isRdma = enclosingRdma || decl.hasAnnotation(RDMA_ANNOTATION)
+                val isRdma = !decl.isHostOnly() && (enclosingRdma || decl.hasAnnotation(RDMA_ANNOTATION))
                 out += RdmaDeclaration(
                     fqn = fqn,
                     kind = if (memberOfClass) RdmaSymbolKind.CLASS_METHOD else RdmaSymbolKind.TOP_LEVEL_FUNCTION,
@@ -482,7 +491,8 @@ object RdmaSymbolIndexer {
 
             is IrSimpleFunction -> {
                 if (decl.isExternal) return
-                val exported = enclosingRdma && containerFqn == topLevelClass && (decl.visibility == DescriptorVisibilities.PUBLIC || decl.visibility == DescriptorVisibilities.INTERNAL)
+                val isRdma = enclosingRdma && !decl.isHostOnly()
+                val exported = isRdma && containerFqn == topLevelClass && (decl.visibility == DescriptorVisibilities.PUBLIC || decl.visibility == DescriptorVisibilities.INTERNAL)
                 val end = decl.endOffset
                 if (end < start) return
                 val fqn = "${containerFqn}.${decl.name.asString()}"
@@ -490,7 +500,7 @@ object RdmaSymbolIndexer {
                     fqn = fqn,
                     kind = RdmaSymbolKind.CLASS_METHOD,
                     hash = RdmaContentHasher.sha256(text.substring(start, end)),
-                    isRdma = enclosingRdma,
+                    isRdma = isRdma,
                     polyfillOwner = topLevelClass.takeIf { it != containerFqn },
                     sourceRange = RdmaSourceRange(path, start, end),
                     emulatable = emulatableOf(decl, nativeRefs(decl)),
@@ -532,7 +542,7 @@ object RdmaSymbolIndexer {
     // The materializer emits standalone Kotlin stubs in the original package. Collect the
     // signatures of dependencies as well: the source of a cross-module function is unavailable.
     private fun recordBridgeFunction(fn: IrSimpleFunction, functions: MutableMap<String, RdmaPolyfillCallable>) {
-        if (!fn.hasAnnotation(RDMA_ANNOTATION)) return
+        if (!fn.hasAnnotation(RDMA_ANNOTATION) || fn.isHostOnly()) return
         val fqn = fn.fqNameWhenAvailable ?: return
         if (fqn.parent() != fn.getPackageFragment().packageFqName || fqn.asString() in functions) return
         val type = fn.returnType

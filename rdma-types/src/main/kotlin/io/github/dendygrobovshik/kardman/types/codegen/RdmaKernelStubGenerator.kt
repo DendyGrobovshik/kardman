@@ -381,6 +381,16 @@ inline fun ${f.name}(${decls(params, inlineFn = true)}): ${kt(ret)} {
             val t = ref(s.type, s.nullable)
             statics.append("        val ${s.name}: ${kt(t)}\n            inline get() = ${fromAbi("RdmaAbi.$js()", t)}\n")
         }
+        for (m in c.staticMethods) {
+            val js = RdmaBridgeNames.staticMember(c.className, m.name)
+            abi += abiSig(js, 0)
+            val ret = returnRef(m)
+            if (ret.type is RdmaType.UnitType) {
+                statics.append("        inline fun ${m.name}() {\n            RdmaAbi.$js()\n        }\n")
+            } else {
+                statics.append("        inline fun ${m.name}(): ${kt(ret)} = ${fromAbi("RdmaAbi.$js()", ret)}\n")
+            }
+        }
         val companion = if (statics.isEmpty()) "" else "\n    companion object {\n$statics    }\n"
         val factory = c.constructors.firstOrNull()?.let { constructorStub(c, it, abi) } ?: ""
         return """

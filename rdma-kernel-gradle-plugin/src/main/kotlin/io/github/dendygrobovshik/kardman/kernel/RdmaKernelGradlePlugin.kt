@@ -278,6 +278,7 @@ class RdmaKernelGradlePlugin : KotlinCompilerPluginSupportPlugin {
             File(it, "RdmaVtable.kt").writeText(vtableIosActualSource(pkg))
             File(it, "RdmaSlotsNative.kt").writeText(slotsIosActualSource(pkg))
         }
+        generateServiceBridges(target)
     }
 
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
@@ -306,6 +307,7 @@ class RdmaKernelGradlePlugin : KotlinCompilerPluginSupportPlugin {
             "${project.buildDir}/generated/rdma/capi/kotlin"
         else
             "${project.buildDir}/generated/rdma/widget-kotlin"
+        generateServiceBridges(project)
         return project.provider {
             listOf(
                 SubpluginOption("backend", backend),
@@ -317,4 +319,10 @@ class RdmaKernelGradlePlugin : KotlinCompilerPluginSupportPlugin {
             )
         }
     }
+}
+
+private fun generateServiceBridges(project: Project) {
+    val sources = File(project.projectDir, "src")
+    val interfaces = RdmaBridgeGenerator.findInterfaces(listOf(sources))
+    RdmaBridgeGenerator.writeAll(File(project.buildDir, "generated/rdma/kotlin/bridges"), interfaces)
 }

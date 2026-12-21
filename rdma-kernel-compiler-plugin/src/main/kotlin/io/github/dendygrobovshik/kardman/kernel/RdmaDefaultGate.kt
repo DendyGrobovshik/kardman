@@ -33,7 +33,6 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
-import org.jetbrains.kotlin.ir.util.primaryConstructor
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.name.FqName
@@ -67,13 +66,13 @@ object RdmaDefaultGate {
             is IrClass -> {
                 val selfRdma = enclosingRdma || decl.hasAnnotation(RDMA_ANNOTATION)
                 val fqn = decl.fqNameWhenAvailable?.asString() ?: decl.name.asString()
-                decl.primaryConstructor?.let { checkParams(it.parameters, fqn, errors) }
+                decl.rdmaPrimaryConstructor()?.let { checkParams(it.parameters, fqn, errors) }
                 for (member in decl.declarations) {
                     checkDeclaration(member, selfRdma, errors)
                 }
             }
             is IrSimpleFunction -> {
-                if (decl.isExternal) return
+                if (decl.isExternal || decl.isHostOnly()) return
                 val selfRdma = enclosingRdma || decl.hasAnnotation(RDMA_ANNOTATION)
                 if (!selfRdma) return
                 val fqn = decl.fqNameWhenAvailable?.asString() ?: decl.name.asString()

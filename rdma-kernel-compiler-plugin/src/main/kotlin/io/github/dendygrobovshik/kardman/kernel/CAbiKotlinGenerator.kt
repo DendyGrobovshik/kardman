@@ -128,6 +128,7 @@ fun $block(handle: COpaquePointer): Long =
             }
             for (prop in info.properties) writeProperty(out, info, prop, registered)
             for (static in info.statics) writeStatic(out, info, static, registered)
+            for (method in info.staticMethods) writeStaticMethod(out, info, method, registered)
             writeVtableSetter(out, info, registered)
         }
         for (fn in plainFunctions) {
@@ -363,6 +364,29 @@ fun $name(): ${kotlinReturnType(m)} {
     return rdmaCaptureError(${defaultForC(m)}) { ${toC(call, m)} }
 }
 """)
+        registered += name
+    }
+
+    private fun writeStaticMethod(out: BufferedWriter, info: RdmaClassInfo, method: MethodInfo, registered: MutableList<String>) {
+        val m = MemberType(
+            method.returnType, method.isList, method.listElementType, method.isMap,
+            method.mapKeyType, method.mapValueType, method.nullableReturn,
+        )
+        val call = "${info.qualifiedName}.${method.name}()"
+        val name = names.symbol("static", info.qualifiedName, method.name)
+        if (method.returnType == "kotlin.Unit" && !method.isList && !method.isMap) {
+            out.write("""
+fun $name() {
+    rdmaCaptureError(Unit) { $call }
+}
+""")
+        } else {
+            out.write("""
+fun $name(): ${kotlinReturnType(m)} {
+    return rdmaCaptureError(${defaultForC(m)}) { ${toC(call, m)} }
+}
+""")
+        }
         registered += name
     }
 

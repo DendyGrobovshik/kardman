@@ -159,7 +159,7 @@ struct RdmaJniCache {
                 out.write("        jfieldID classBlock = nullptr;\n")
                 out.write("        jmethodID shellFactory = nullptr;\n")
             }
-            if (info.statics.isNotEmpty()) {
+            if (info.statics.isNotEmpty() || info.staticMethods.isNotEmpty()) {
                 out.write("        jclass companionClazz = nullptr;\n")
                 out.write("        jfieldID companionField = nullptr;\n")
             }
@@ -174,6 +174,9 @@ struct RdmaJniCache {
             }
             for (static in info.statics) {
                 out.write("        jmethodID static_get_${static.name} = nullptr;\n")
+            }
+            for (method in info.staticMethods) {
+                out.write("        jmethodID static_method_${method.name} = nullptr;\n")
             }
             out.write("    };\n")
             out.write("    ${info.jniId}Cache ${info.jniId}_cache;\n")
@@ -267,7 +270,7 @@ void initJniCache(JNIEnv* env) {
         g_rdmaCache.$cacheVar.clazz = (jclass)env->NewGlobalRef(localCls);
         env->DeleteLocalRef(localCls);
 """)
-            if (info.statics.isNotEmpty()) {
+            if (info.statics.isNotEmpty() || info.staticMethods.isNotEmpty()) {
                 val companionJni = "$jniClassName\$Companion"
                 out.write("""
         jclass companionLocal = env->FindClass("$companionJni");
@@ -307,6 +310,10 @@ void initJniCache(JNIEnv* env) {
                 val retSig = JniTypeMapper.jniSignature(static.type)
                 val getterName = JniTypeMapper.jvmGetterName(static.name)
                 out.write("        g_rdmaCache.$cacheVar.static_get_${static.name} = env->GetMethodID(g_rdmaCache.$cacheVar.companionClazz, \"$getterName\", \"()$retSig\");\n")
+            }
+            for (method in info.staticMethods) {
+                val retSig = JniTypeMapper.jniSignature(method.returnType)
+                out.write("        g_rdmaCache.$cacheVar.static_method_${method.name} = env->GetMethodID(g_rdmaCache.$cacheVar.companionClazz, \"${method.name}\", \"()$retSig\");\n")
             }
             out.write("    }\n")
         }
@@ -385,6 +392,9 @@ void initJniCache(JNIEnv* env) {
     }
 
     private fun generateProxyHeader(info: RdmaClassInfo, file: String) {
+        val constructorDeclaration = if (info.constructors.isEmpty()) "" else {
+            "jsi::Object create${info.jniId}Instance(jsi::Runtime& rt, JavaVM* jvm, const jsi::Value* args, size_t count);\n"
+        }
         val out = output("$file.h", "$file.h").bufferedWriter()
         out.write("""#pragma once
 #include <jsi/jsi.h>
@@ -405,8 +415,7 @@ public:
 };
 
 void register${info.jniId}Bridge(jsi::Runtime& rt, JavaVM* jvm);
-jsi::Object create${info.jniId}Instance(jsi::Runtime& rt, JavaVM* jvm, const jsi::Value* args, size_t count);
-jsi::Object create${info.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj);
+${constructorDeclaration}jsi::Object create${info.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj);
 
 $nsClose} // namespace rdma
 } // namespace facebook
@@ -839,6 +848,34 @@ void register${info.jniId}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
         }
         out.write("    g_${info.jniId}Proto = new jsi::Object(std::move(proto));\n}\n\n")
 
+        if (info.constructors.isNotEmpty()) writeInstanceFactory(out, info)
+
+        // Wrapper: creates JSI object around existing jobject (for @RDMA return values)
+        val unwrap = if (info.nativeReplacement) """
+    JNIEnv* env = nullptr;
+    jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
+    const auto block = env->GetLongField(globalObj, g_rdmaCache.${info.jniId}_cache.classBlock);
+    if (block) {
+        auto instance = rdmaUnwrapClass(rt, block);
+        env->DeleteGlobalRef(globalObj);
+        return instance;
+    }
+""" else ""
+        out.write("""jsi::Object create${info.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj) {
+$unwrap
+    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.jniId}Proto));
+    jsObj.setNativeState(rt, std::make_shared<${info.jniId}NativeState>(jvm, globalObj));
+    return jsObj;
+}
+
+""")
+
+        out.write("$nsClose} // namespace rdma\n} // namespace facebook\n")
+        out.close()
+    }
+
+    private fun writeInstanceFactory(out: BufferedWriter, info: RdmaClassInfo) {
+        val cacheVar = "${info.jniId}_cache"
         out.write("""jsi::Object create${info.jniId}Instance(jsi::Runtime& rt, JavaVM* jvm, const jsi::Value* argv, size_t count) {
     const RdmaHostArgs args(rt, argv, count, ${(info.constructors.firstOrNull()?.parameters?.indexOfLast { !it.hasDefault } ?: -1) + 1});
     JNIEnv* env = nullptr;
@@ -944,29 +981,6 @@ void register${info.jniId}Bridge(jsi::Runtime& rt, JavaVM* jvm) {
             out.write("    env->DeleteLocalRef(localObj);\n\n")
         }
         out.write("    return create${info.jniId}Wrapper(rt, jvm, globalObj);\n}\n\n")
-
-        // Wrapper: creates JSI object around existing jobject (for @RDMA return values)
-        val unwrap = if (info.nativeReplacement) """
-    JNIEnv* env = nullptr;
-    jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
-    const auto block = env->GetLongField(globalObj, g_rdmaCache.${info.jniId}_cache.classBlock);
-    if (block) {
-        auto instance = rdmaUnwrapClass(rt, block);
-        env->DeleteGlobalRef(globalObj);
-        return instance;
-    }
-""" else ""
-        out.write("""jsi::Object create${info.jniId}Wrapper(jsi::Runtime& rt, JavaVM* jvm, jobject globalObj) {
-$unwrap
-    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.jniId}Proto));
-    jsObj.setNativeState(rt, std::make_shared<${info.jniId}NativeState>(jvm, globalObj));
-    return jsObj;
-}
-
-""")
-
-        out.write("$nsClose} // namespace rdma\n} // namespace facebook\n")
-        out.close()
     }
 
     private fun generateBridge(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo>, ids: JniEntryIds) {
@@ -1043,6 +1057,9 @@ $nsOpen
             for (static in info.statics) {
                 cpp.write(staticImpl(info, static, infos))
             }
+            for (method in info.staticMethods) {
+                cpp.write(staticImpl(info, StaticInfo(method.name, method.returnType, method.nullableReturn), infos, "static_method_${method.name}"))
+            }
         }
         cpp.write("""
 void initUserBridgeJniCaches(JNIEnv* env) {
@@ -1075,7 +1092,7 @@ void installUserBridge(jsi::Runtime& rt, JavaVM* jvm, jsi::Object& rdma) {
 """)
         }
 
-        for (info in infos) {
+        for (info in infos.filter { it.constructors.isNotEmpty() }) {
             val createFnName = RdmaBridgeNames.factory(info.className)
             val paramCount = info.constructors.firstOrNull()?.parameters?.size ?: 0
             cpp.write("""
@@ -1104,6 +1121,9 @@ void installUserBridge(jsi::Runtime& rt, JavaVM* jvm, jsi::Object& rdma) {
         for (info in infos) {
             for (static in info.statics) {
                 cpp.write(staticRegistration(info, static))
+            }
+            for (method in info.staticMethods) {
+                cpp.write(staticRegistration(info, StaticInfo(method.name, method.returnType, method.nullableReturn)))
             }
         }
         for (e in enums) {
@@ -1138,7 +1158,7 @@ jsi::Value createWithOverrides(jsi::Runtime& rt, JavaVM* jvm, const std::string&
         argsVec.push_back(ctorArgs.getValueAtIndex(rt, i));
     }
 """)
-        for (info in infos) {
+        for (info in infos.filter { it.constructors.isNotEmpty() }) {
             val openMethodCount = info.methods.count { it.isOpen }
             cpp.write("""
     if (className == "${info.qualifiedName}") {
@@ -1492,16 +1512,29 @@ static jsi::Value rdma_enum_${n}_valueof(jsi::Runtime& r, JavaVM* jvm, const jsi
         return sb.toString()
     }
 
-    private fun staticImpl(info: RdmaClassInfo, static: StaticInfo, allClasses: List<RdmaClassInfo>): String {
+    private fun staticImpl(
+        info: RdmaClassInfo,
+        static: StaticInfo,
+        allClasses: List<RdmaClassInfo>,
+        jniMethod: String = "static_get_${static.name}",
+    ): String {
         val cacheVar = "${info.jniId}_cache"
         val body = when {
+            static.type == "kotlin.Unit" -> {
+                """
+    jobject companion = env->GetStaticObjectField(g_rdmaCache.$cacheVar.clazz, g_rdmaCache.$cacheVar.companionField);
+    env->CallVoidMethod(companion, g_rdmaCache.$cacheVar.$jniMethod);
+    env->DeleteLocalRef(companion);
+    return jsi::Value::undefined();
+"""
+            }
             isEnumType(static.type) -> {
                 val nullCheck = if (static.nullable) {
                     "    if (jret == nullptr) { env->DeleteLocalRef(companion); return jsi::Value::null(); }\n"
                 } else ""
                 """
     jobject companion = env->GetStaticObjectField(g_rdmaCache.$cacheVar.clazz, g_rdmaCache.$cacheVar.companionField);
-    jobject jret = env->CallObjectMethod(companion, g_rdmaCache.$cacheVar.static_get_${static.name});
+    jobject jret = env->CallObjectMethod(companion, g_rdmaCache.$cacheVar.$jniMethod);
 $nullCheck    auto jname = (jstring)env->CallObjectMethod(jret, g_rdmaCache.enumName);
     auto cstr = env->GetStringUTFChars(jname, nullptr);
     auto ret = jsi::String::createFromUtf8(r, cstr);
@@ -1530,7 +1563,7 @@ $nullCheck    auto jname = (jstring)env->CallObjectMethod(jret, g_rdmaCache.enum
                 }
                 """
     jobject companion = env->GetStaticObjectField(g_rdmaCache.$cacheVar.clazz, g_rdmaCache.$cacheVar.companionField);
-    jobject jret = env->CallObjectMethod(companion, g_rdmaCache.$cacheVar.static_get_${static.name});
+    jobject jret = env->CallObjectMethod(companion, g_rdmaCache.$cacheVar.$jniMethod);
 $nullCheck$wrapExpr"""
             }
             static.type == "kotlin.String" -> {
@@ -1539,7 +1572,7 @@ $nullCheck$wrapExpr"""
                 } else ""
                 """
     jobject companion = env->GetStaticObjectField(g_rdmaCache.$cacheVar.clazz, g_rdmaCache.$cacheVar.companionField);
-    auto jret = (jstring)env->CallObjectMethod(companion, g_rdmaCache.$cacheVar.static_get_${static.name});
+    auto jret = (jstring)env->CallObjectMethod(companion, g_rdmaCache.$cacheVar.$jniMethod);
 $nullCheck    auto ret = rdmaJStringToJs(env, r, jret);
     if (jret) env->DeleteLocalRef(jret);
     env->DeleteLocalRef(companion);
@@ -1548,10 +1581,10 @@ $nullCheck    auto ret = rdmaJStringToJs(env, r, jret);
             }
             else -> {
                 val call = when (static.type) {
-                    "kotlin.Int" -> "env->CallIntMethod(companion, g_rdmaCache.$cacheVar.static_get_${static.name})"
-                    "kotlin.Boolean" -> "env->CallBooleanMethod(companion, g_rdmaCache.$cacheVar.static_get_${static.name})"
-                    "kotlin.Long" -> "env->CallLongMethod(companion, g_rdmaCache.$cacheVar.static_get_${static.name})"
-                    else -> "env->CallDoubleMethod(companion, g_rdmaCache.$cacheVar.static_get_${static.name})"
+                    "kotlin.Int" -> "env->CallIntMethod(companion, g_rdmaCache.$cacheVar.$jniMethod)"
+                    "kotlin.Boolean" -> "env->CallBooleanMethod(companion, g_rdmaCache.$cacheVar.$jniMethod)"
+                    "kotlin.Long" -> "env->CallLongMethod(companion, g_rdmaCache.$cacheVar.$jniMethod)"
+                    else -> "env->CallDoubleMethod(companion, g_rdmaCache.$cacheVar.$jniMethod)"
                 }
                 val wrap = when (static.type) {
                     "kotlin.Boolean" -> "$call"

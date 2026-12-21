@@ -160,6 +160,10 @@ class CAbiCppGenerator(
                 val ret = memberCppType(static.type)
                 out.write(cWrapper(ret, names.symbol("static", info.qualifiedName, static.name), emptyList()) + "\n")
             }
+            for (method in info.staticMethods) {
+                val ret = memberCppType(method.returnType)
+                out.write(cWrapper(ret, names.symbol("static", info.qualifiedName, method.name), emptyList()) + "\n")
+            }
             out.write(cWrapper("void", names.symbol("vt", info.qualifiedName), listOf("void*" to "handle", "void*" to "vtable")) + "\n")
         }
         for (fn in functions.filter { !it.suspend }) {
@@ -192,6 +196,9 @@ class CAbiCppGenerator(
     // ------------------------------------------------------------- proxy files
 
     private fun generateProxyHeader(info: RdmaClassInfo) {
+        val constructorDeclaration = if (info.constructors.isEmpty()) "" else {
+            "jsi::Object create${info.proxyName}Instance(jsi::Runtime& rt, const jsi::Value* args, size_t count);\n"
+        }
         val out = output("${info.proxyName}Proxy.h", "${info.proxyName}Proxy.h").bufferedWriter()
         out.write("""#pragma once
 #include <jsi/jsi.h>
@@ -212,8 +219,7 @@ public:
 };
 
 void register${info.proxyName}Bridge(jsi::Runtime& rt);
-jsi::Object create${info.proxyName}Instance(jsi::Runtime& rt, const jsi::Value* args, size_t count);
-jsi::Object create${info.proxyName}Wrapper(jsi::Runtime& rt, void* handle);
+${constructorDeclaration}jsi::Object create${info.proxyName}Wrapper(jsi::Runtime& rt, void* handle);
 
 $nsClose} // namespace rdma
 } // namespace facebook
@@ -505,7 +511,33 @@ void register${info.proxyName}Bridge(jsi::Runtime& rt) {
         }
         out.write("    g_${info.proxyName}Proto = new jsi::Object(std::move(proto));\n}\n\n")
 
-        // create instance
+        if (info.constructors.isNotEmpty()) writeInstanceFactory(out, info)
+
+        // wrapper
+        val unwrap = if (info.nativeReplacement) """
+    const auto block = ${names.symbol("classBlock", info.qualifiedName)}(handle);
+    if (block) {
+        auto instance = rdmaUnwrapClass(rt, block);
+        rdma_disposeStableRef(handle);
+        return instance;
+    }
+""" else ""
+        out.write("""jsi::Object create${info.proxyName}Wrapper(jsi::Runtime& rt, void* handle) {
+$unwrap
+    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.proxyName}Proto));
+    jsObj.setNativeState(rt, std::make_shared<${info.proxyName}NativeState>(handle));
+    return jsObj;
+}
+
+""")
+
+        out.write("$nsClose} // namespace rdma\n} // namespace facebook\n")
+        out.close()
+    }
+
+    // ------------------------------------------------------------------ bridge
+
+    private fun writeInstanceFactory(out: BufferedWriter, info: RdmaClassInfo) {
         out.write("""jsi::Object create${info.proxyName}Instance(jsi::Runtime& rt, const jsi::Value* argv, size_t count) {
     const RdmaHostArgs args(rt, argv, count, ${(info.constructors.firstOrNull()?.parameters?.indexOfLast { !it.hasDefault } ?: -1) + 1});
     void* handle = nullptr;
@@ -585,30 +617,7 @@ void register${info.proxyName}Bridge(jsi::Runtime& rt) {
             out.write("    handle = ${names.symbol("ctor", info.qualifiedName)}($callArgs);\n")
         }
         out.write("    return create${info.proxyName}Wrapper(rt, handle);\n}\n\n")
-
-        // wrapper
-        val unwrap = if (info.nativeReplacement) """
-    const auto block = ${names.symbol("classBlock", info.qualifiedName)}(handle);
-    if (block) {
-        auto instance = rdmaUnwrapClass(rt, block);
-        rdma_disposeStableRef(handle);
-        return instance;
     }
-""" else ""
-        out.write("""jsi::Object create${info.proxyName}Wrapper(jsi::Runtime& rt, void* handle) {
-$unwrap
-    auto jsObj = jsi::Object::create(rt, jsi::Value(rt, *g_${info.proxyName}Proto));
-    jsObj.setNativeState(rt, std::make_shared<${info.proxyName}NativeState>(handle));
-    return jsObj;
-}
-
-""")
-
-        out.write("$nsClose} // namespace rdma\n} // namespace facebook\n")
-        out.close()
-    }
-
-    // ------------------------------------------------------------------ bridge
 
     private fun generateBridge(infos: List<RdmaClassInfo>, functions: List<RdmaFunctionInfo>, enums: List<RdmaEnumInfo> = emptyList()) {
         val out = output("RdmaBridge$fileSuffix.h", "RdmaBridge$fileSuffix.h").bufferedWriter()
@@ -668,6 +677,9 @@ $nsOpen
             for (static in info.statics) {
                 cpp.write(staticImpl(info, static, infos))
             }
+            for (method in info.staticMethods) {
+                cpp.write(staticImpl(info, StaticInfo(method.name, method.returnType, method.nullableReturn), infos))
+            }
         }
         // Enum member bridges: validate through the Kotlin/Native `valueOf`, so an
         // invalid name surfaces as a kernel-side error via checkKotlinError.
@@ -713,7 +725,7 @@ static jsi::Value js_${names.symbol("valueOf", e.qualifiedName)}(jsi::Runtime& r
 """)
         }
 
-        for (info in infos) {
+        for (info in infos.filter { it.constructors.isNotEmpty() }) {
             val target = targets.getValue(info.packageName)
             val createFnName = RdmaBridgeNames.factory(info.className)
             val paramCount = info.constructors.firstOrNull()?.parameters?.size ?: 0
@@ -743,6 +755,9 @@ static jsi::Value js_${names.symbol("valueOf", e.qualifiedName)}(jsi::Runtime& r
             for (static in info.statics) {
                 cpp.write(staticRegistration(info, static, targets.getValue(info.packageName)))
             }
+            for (method in info.staticMethods) {
+                cpp.write(staticRegistration(info, StaticInfo(method.name, method.returnType, method.nullableReturn), targets.getValue(info.packageName)))
+            }
         }
         for (e in enums) {
             val target = targets.getValue(e.packageName)
@@ -769,7 +784,7 @@ static jsi::Value js_${names.symbol("valueOf", e.qualifiedName)}(jsi::Runtime& r
     argsVec.reserve(argCount);
     for (size_t i = 0; i < argCount; i++) argsVec.push_back(ctorArgs.getValueAtIndex(rt, i));
 """)
-        for (info in infos) {
+        for (info in infos.filter { it.constructors.isNotEmpty() }) {
             val openMethodCount = info.methods.count { it.isOpen }
             cpp.write("""
     if (className == "${info.qualifiedName}") {
@@ -1215,6 +1230,7 @@ $nsClose} // namespace rdma
     private fun staticImpl(info: RdmaClassInfo, static: StaticInfo, allClasses: List<RdmaClassInfo>): String {
         val call = "${names.symbol("static", info.qualifiedName, static.name)}()"
         val body = when {
+            static.type == "kotlin.Unit" -> "    $call;\n    checkKotlinError(r);\n    return jsi::Value::undefined();\n"
             static.type == "kotlin.String" -> "    auto jret = $call;\n    checkKotlinError(r);\n    return rdmaCStrToJs(r, jret);\n"
             isEnumType(static.type) -> "    auto jret = $call;\n    checkKotlinError(r);\n    return jsi::String::createFromUtf8(r, jret);\n"
             static.type == "kotlin.Int" -> "    auto jret = $call;\n    checkKotlinError(r);\n    return jsi::Value((double)jret);\n"
@@ -1222,8 +1238,9 @@ $nsClose} // namespace rdma
             static.type == "kotlin.Long" -> "    auto jret = $call;\n    checkKotlinError(r);\n    return rdmaLongToJs(r, (long long)jret);\n"
             isObjectRef(static.type) -> {
                 val rdma = rdmaClassByName(static.type, allClasses)
-                if (rdma != null) "    void* jret = $call;\n    checkKotlinError(r);\n    return create${rdma.proxyName}Wrapper(r, jret);\n"
-                else "    void* jret = $call;\n    checkKotlinError(r);\n    return wrapAnyCAbi(r, nullptr, jret);\n"
+                val wrap = if (rdma != null) "create${rdma.proxyName}Wrapper(r, jret)" else "wrapAnyCAbi(r, nullptr, jret)"
+                val nullCheck = if (static.nullable) "    if (!jret) return jsi::Value::null();\n" else ""
+                "    void* jret = $call;\n    checkKotlinError(r);\n$nullCheck    return $wrap;\n"
             }
             else -> "    auto jret = $call;\n    checkKotlinError(r);\n    return jsi::Value(jret);\n"
         }

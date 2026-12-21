@@ -195,7 +195,7 @@ at its last release. When the class cannot run in JS or its snapshot lacks the c
 release preparation reports the class. Deprecate it and migrate callers before removal.
 
 When an exported class stays in the API, keep its released methods, property accessors
-and companion getters available to already built plugins. You can deprecate a member
+and companion getters and methods available to already built plugins. You can deprecate a member
 and delegate it to replacement code. The release rejects removal of an individual member
 because R restores whole classes.
 

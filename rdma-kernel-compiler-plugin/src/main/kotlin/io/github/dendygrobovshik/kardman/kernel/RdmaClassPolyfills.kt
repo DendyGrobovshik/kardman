@@ -56,7 +56,7 @@ internal object RdmaClassPolyfills {
         val parameters = api.constructors.single().parameters + methods.flatMap { it.parameters }
         if (parameters.any { it.hasDefault && it.defaultValue == null }) return "the source for a parameter default is unavailable"
         val wireTypes = parameters.map { it.type } + properties.map { it.type } +
-            api.statics.map { it.type } + methods.map { it.returnType }
+            api.statics.map { it.type } + methods.map { it.returnType } + api.staticMethods.map { it.returnType }
         val indirect = wireTypes.firstOrNull { it !in directTypes }
         return indirect?.let { "JS-backed members cannot marshal $it yet" }
     }
@@ -80,6 +80,10 @@ internal object RdmaClassPolyfills {
         for (property in api.statics) {
             val key = RdmaBridgeNames.staticMember(name, property.name)
             appendLine("    global.$obj[\"$key\"] = { `$name`.`${property.name}` }")
+        }
+        for (method in api.staticMethods) {
+            val key = RdmaBridgeNames.staticMember(name, method.name)
+            appendLine("    global.$obj[\"$key\"] = { `$name`.`${method.name}`() }")
         }
         for (widget in (api.methods + api.internalMethods).mapNotNull { it.composable?.withWidgetReceiver() }) {
             append(RdmaComposablePolyfills.registration(widget, RdmaComposablePolyfills.methodReference(widget), api.nativeReplacement))
