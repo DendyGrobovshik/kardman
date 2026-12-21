@@ -57,7 +57,8 @@ an `@RDMA` function or exposed through a companion property.
 Use `@Bridge` on a host service interface to generate that class. `@Bridge interface Logger`
 produces `LoggerBridge`, which delegates to a host implementation, keeps the constructor
 host-only, and publishes the bound instance as `LoggerBridge.current`. Live code reads the
-service with `LoggerBridge.takeOrNull()`. The host constructs the bridge and assigns
+service with `LoggerBridge.takeOrNull()`. `LoggerBridge.isBridged()` is true when
+`LoggerBridge.current` is set. The host constructs the bridge and assigns
 `LoggerBridge.current` before live code runs.
 
 Not supported: overloaded functions and methods, secondary constructors, extension

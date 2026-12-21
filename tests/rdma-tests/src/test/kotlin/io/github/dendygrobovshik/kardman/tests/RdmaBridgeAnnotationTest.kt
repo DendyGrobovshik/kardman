@@ -85,23 +85,30 @@ class RdmaBridgeAnnotationTest {
         assertTrue(loggerBridge.constructors.isEmpty())
         assertTrue(loggerBridge.methods.map { it.name }.containsAll(listOf("i", "w", "e")))
         assertEquals(listOf("current"), loggerBridge.statics.map { it.name })
-        assertEquals(listOf("takeOrNull"), loggerBridge.staticMethods.map { it.name })
-        assertTrue(loggerBridge.staticMethods.single().nullableReturn)
-        assertEquals("sample.LoggerBridge", loggerBridge.staticMethods.single().returnType)
-        assertFalse(loggerBridge.methods.any { it.name == "takeOrNull" })
-        assertTrue(api.functions.none { it.name == "takeOrNull" })
+        assertEquals(listOf("takeOrNull", "isBridged"), loggerBridge.staticMethods.map { it.name })
+        val takeOrNull = loggerBridge.staticMethods.single { it.name == "takeOrNull" }
+        assertTrue(takeOrNull.nullableReturn)
+        assertEquals("sample.LoggerBridge", takeOrNull.returnType)
+        val isBridged = loggerBridge.staticMethods.single { it.name == "isBridged" }
+        assertFalse(isBridged.nullableReturn)
+        assertEquals("kotlin.Boolean", isBridged.returnType)
+        assertFalse(loggerBridge.methods.any { it.name == "takeOrNull" || it.name == "isBridged" })
+        assertTrue(api.functions.none { it.name == "takeOrNull" || it.name == "isBridged" })
 
         val stubs = RdmaKernelStubGenerator(listOf(api), "test", "sample.plugin", "").generate()
             .values.joinToString("\n")
         assertContains(stubs, RdmaBridgeNames.staticMember("LoggerBridge", "current"))
         assertContains(stubs, "inline fun takeOrNull(): sample.LoggerBridge?")
         assertContains(stubs, RdmaBridgeNames.staticMember("LoggerBridge", "takeOrNull"))
+        assertContains(stubs, "inline fun isBridged(): kotlin.Boolean")
+        assertContains(stubs, RdmaBridgeNames.staticMember("LoggerBridge", "isBridged"))
         assertFalse(stubs.contains(RdmaBridgeNames.factory("LoggerBridge")))
 
         fun checkBridge(files: Map<String, ByteArrayOutputStream>) {
             val bridge = files.getValue("RdmaBridge.cpp").toString("UTF-8")
             assertContains(bridge, RdmaBridgeNames.staticMember("LoggerBridge", "current"))
             assertContains(bridge, RdmaBridgeNames.staticMember("LoggerBridge", "takeOrNull"))
+            assertContains(bridge, RdmaBridgeNames.staticMember("LoggerBridge", "isBridged"))
             assertFalse(bridge.contains(RdmaBridgeNames.factory("LoggerBridge")))
         }
         val jni = mutableMapOf<String, ByteArrayOutputStream>()

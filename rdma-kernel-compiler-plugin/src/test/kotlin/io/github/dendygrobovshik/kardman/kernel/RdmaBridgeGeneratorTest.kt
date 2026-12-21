@@ -53,8 +53,10 @@ class RdmaBridgeGeneratorTest {
         assertContains(generated, ") : Logger by impl {")
         assertContains(generated, "var current: LoggerBridge? = null")
         assertContains(generated, "fun takeOrNull(): LoggerBridge? = current")
+        assertContains(generated, "fun isBridged(): Boolean = current != null")
         assertFalse(generated.contains("Logger.Companion.takeOrNull"))
         assertFalse(generated.contains("@HostOnly\n        fun takeOrNull"))
+        assertFalse(generated.contains("@HostOnly\n        fun isBridged"))
     }
 
     @Test
@@ -70,6 +72,7 @@ class RdmaBridgeGeneratorTest {
         """.trimIndent()
         val generated = RdmaBridgeGenerator.generate(RdmaBridgeGenerator.findInterfaces(source).single())
         assertContains(generated, "fun takeOrNull(): AnalyticsServiceBridge? = current")
+        assertContains(generated, "fun isBridged(): Boolean = current != null")
         assertFalse(generated.contains("AnalyticsService.Companion.takeOrNull"))
     }
 
@@ -96,6 +99,7 @@ class RdmaBridgeGeneratorTest {
         val generated = File(out, "sample/LoggerBridge.kt")
         assertTrue(generated.isFile)
         assertContains(generated.readText(), "fun takeOrNull(): LoggerBridge? = current")
+        assertContains(generated.readText(), "fun isBridged(): Boolean = current != null")
         assertFalse(generated.readText().contains("Logger.Companion.takeOrNull"))
 
         File(src, "Logger.kt").writeText("package sample\ninterface Logger")

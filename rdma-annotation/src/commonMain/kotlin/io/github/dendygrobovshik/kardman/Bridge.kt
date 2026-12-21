@@ -18,7 +18,8 @@ package io.github.dendygrobovshik.kardman
 /**
  * Marks a host service interface. The kernel Gradle plugin generates an `@RDMA`
  * `{Name}Bridge` class that plugins call. Live code reads the bound service with
- * `{Name}Bridge.takeOrNull()`.
+ * `{Name}Bridge.takeOrNull()` and checks whether it is bound with
+ * `{Name}Bridge.isBridged()`.
  */
 @Target(AnnotationTarget.CLASS)
 @Retention(AnnotationRetention.BINARY)
