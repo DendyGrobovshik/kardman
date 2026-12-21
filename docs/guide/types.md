@@ -25,6 +25,7 @@ violation is a compile error in the kernel.
 | `@RDMA` enum | by copy, as the entry name | the plugin holds the name string; the kernel rebuilds the entry |
 | `@RDMA` class | by reference | in kernel memory; the plugin holds a proxy |
 | `@RDMA` companion `val` | by reference | a kernel singleton |
+| `@RDMA` companion function | same as a method result | the kernel runs the function |
 | `List<T>` / `MutableList<T>` | by reference | in kernel memory after the first crossing |
 | `Map<K, V>` / `MutableMap<K, V>` | by reference | in kernel memory after the first crossing |
 | function type | by registration | the body stays in the plugin; the kernel holds a reference |

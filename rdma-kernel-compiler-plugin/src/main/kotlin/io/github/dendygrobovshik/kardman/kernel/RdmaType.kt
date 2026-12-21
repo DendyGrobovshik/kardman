@@ -251,6 +251,16 @@ object RdmaTypeValidator {
         classInfo.statics.forEach { s ->
             if (s.type != "kotlin.Unit") checkLeaf(s.type, "$prefix: static '${s.name}'")
         }
+        classInfo.staticMethods.forEach { m ->
+            if (m.isSuspend) errors += "$prefix: companion method '${m.name}': suspend companion methods are not supported"
+            if (m.parameters.isNotEmpty()) errors += "$prefix: companion method '${m.name}': companion methods with parameters are not supported"
+            if (m.isList || m.isMap || m.returnFunctionType != null) {
+                errors += "$prefix: companion method '${m.name}': list, map and lambda returns are not supported"
+            }
+            errors += trailingErrors(m.parameters.map { it.name to it.hasDefault }, "$prefix: companion method '${m.name}'")
+            m.parameters.forEachIndexed { i, p -> checkParameter(p, "$prefix: companion method '${m.name}' parameter '${p.name}'") }
+            checkMethodReturn(m, "$prefix: companion method '${m.name}' return")
+        }
         return errors
     }
 }

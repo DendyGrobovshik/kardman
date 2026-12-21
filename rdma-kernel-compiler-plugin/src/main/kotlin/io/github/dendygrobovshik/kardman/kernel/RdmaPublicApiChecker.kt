@@ -67,6 +67,7 @@ object RdmaPublicApiChecker {
                         if (!isSynthetic &&
                             declaration.visibility == DescriptorVisibilities.PUBLIC &&
                             !declaration.hasAnnotation(RDMA_ANNOTATION) &&
+                            !declaration.isHostOnly() &&
                             !declaration.hasAnnotation(CNAME_ANNOTATION) &&
                             !isCAbiScaffolding &&
                             name !in allowlist

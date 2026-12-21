@@ -257,7 +257,9 @@ object RdmaPluginComposeEntryCallChecker : FirExpressionChecker<FirFunctionCall>
         if (RdmaPluginTransformState.isGeneratedSource(context.containingFile?.path)) return
         val symbol = expression.calleeReference.toResolvedSymbol<FirNamedFunctionSymbol>() ?: return
         val callableId = symbol.callableId
-        callableId.classId?.asSingleFqName()?.asString()?.let { owner ->
+        callableId.classId?.let { classId ->
+            val ownerId = if (classId.shortClassName.asString() == "Companion") classId.outerClassId ?: classId else classId
+            val owner = ownerId.asSingleFqName().asString()
             if (isKernelType(owner)) RdmaPluginTransformState.recordUsedSymbol(owner)
             return
         }

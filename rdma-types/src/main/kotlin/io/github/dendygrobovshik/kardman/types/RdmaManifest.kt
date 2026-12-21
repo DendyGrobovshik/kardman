@@ -26,6 +26,8 @@ data class RdmaClassInfo(
     val methods: List<MethodInfo>,
     val properties: List<PropertyInfo>,
     val statics: List<StaticInfo> = emptyList(),
+    /** Public companion functions exposed to plugins, e.g. `LoggerBridge.takeOrNull()`. */
+    val staticMethods: List<MethodInfo> = emptyList(),
     /** FQN of the `@RDMA` superclass, if this class extends one (the plugin stub mirrors it). */
     val superClass: String? = null,
     /** True for an `open`/`abstract` class (its plugin stub is open too). */

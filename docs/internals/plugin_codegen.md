@@ -95,7 +95,7 @@ write their own entries on that object. Shared runtime operations live on `RDMA`
 | top-level function | `pkg.price(args…)` |
 | suspend function / method | `pkg.rdmaZasync_fetch(id, args…)` / `pkg.rdmaZasyncMethod_PersonZsfetch(id, self, args…)` |
 | widget | `pkg.rdmaZwidget_Panel(args…)` |
-| companion property | `pkg.rdmaZstatic_PersonZsDefault()` |
+| companion property / function | `pkg.rdmaZstatic_PersonZsDefault()` / `pkg.rdmaZstatic_LoggerBridgeZstakeOrNull()` |
 | enum entry / ordinal / valueOf | entry name string / `pkg.rdmaZordinal_Mode(name)` / `pkg.rdmaZvalueOf_Mode(name)` |
 | lambda argument | id from `RDMA.registerBlock(fn, pluginId)` |
 | defaulted trailing argument | omitted / `undefined` |

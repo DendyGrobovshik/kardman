@@ -141,6 +141,10 @@ class RdmaKernelGenerationExtension(
         if (publicApiErrors.isNotEmpty()) {
             error("Non-@RDMA public declarations in kernel module:\n" + publicApiErrors.joinToString("\n"))
         }
+        val bridgeErrors = RdmaBridgeChecker.check(moduleFragment)
+        if (bridgeErrors.isNotEmpty()) {
+            error("Invalid @Bridge declarations:\n" + bridgeErrors.joinToString("\n"))
+        }
 
         val classes = RdmaClassExtractor.extractWithClasses(moduleFragment)
         val classInfos = classes.map { it.info.copy(nativeReplacement = it.info.nativeReplacement && RdmaClassPolyfills.canReplace(it.info)) }

@@ -258,6 +258,7 @@ object RdmaPolyfillMaterializer {
                         export.classShape?.enumApi != null -> listOf(RdmaBridgeNames.enumOrdinal(name), RdmaBridgeNames.enumValueOf(name))
                         export.classShape != null -> listOf(RdmaBridgeNames.factory(name)) +
                             export.classShape.api?.statics.orEmpty().map { RdmaBridgeNames.staticMember(name, it.name) } +
+                            export.classShape.api?.staticMethods.orEmpty().map { RdmaBridgeNames.staticMember(name, it.name) } +
                             export.classShape.api?.let { api -> (api.methods + api.internalMethods).filter { it.isSuspend }.map { RdmaBridgeNames.asyncMethod(name, it.name) } }.orEmpty()
                         else -> listOf(when { callableByName[export.target]?.api?.composable == true -> RdmaBridgeNames.widget(name); callableByName[export.target]?.suspend == true -> RdmaBridgeNames.async(name); else -> RdmaBridgeNames.function(name) })
                     }
@@ -341,7 +342,9 @@ object RdmaPolyfillMaterializer {
 
     private fun extractHeader(text: String): String = text.lines()
         .filter(::isHeaderLine)
-        .filterNot { it.trimEnd().endsWith(".RDMA") || it.trimEnd().endsWith(".Polyfill") || it.trimEnd().endsWith(".RuntimeLocal") }
+        .filterNot { line ->
+            listOf(".RDMA", ".Polyfill", ".RuntimeLocal", ".HostOnly").any(line.trimEnd()::endsWith)
+        }
         .joinToString("\n")
 
     // FIR source ranges may begin at `fun`, omitting its suspend modifier.
@@ -364,7 +367,7 @@ object RdmaPolyfillMaterializer {
     }
 
     private fun stripAnnotations(text: String): String =
-        text.replace(Regex("@RDMA\\b\\s*"), "").replace(Regex("@RuntimeLocal\\b\\s*"), "").replace(Regex("@Polyfill\\s*\\([^)]*\\)\\s*"), "")
+        text.replace(Regex("@(?:RDMA|RuntimeLocal|HostOnly)\\b\\s*"), "").replace(Regex("@Polyfill\\s*\\([^)]*\\)\\s*"), "")
 
     /**
      * Injects a default-parameter prologue into a polyfilled top-level function. The plugin calls

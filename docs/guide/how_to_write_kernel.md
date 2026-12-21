@@ -41,6 +41,7 @@ typed declarations of the same names and use them as ordinary Kotlin.
 | subclass of an `@RDMA` class | use it wherever the superclass is expected; inherited members are not repeated |
 | `enum class` | use its entries, `.name`, `.ordinal`, `valueOf`, `when` |
 | companion `val` | read it as a static (`Alignment.Center`) |
+| companion function | call it as a static (`LoggerBridge.takeOrNull()`) |
 | top-level function | call it; `suspend` functions are awaited |
 | `@Composable` top-level function | call it as a **widget** from plugin composables |
 
@@ -48,6 +49,17 @@ Every type in an `@RDMA` signature must be a boundary type — primitives, `Stri
 `@RDMA` classes and enums, `List`/`Map` of those, function types, `Unit`. The full table
 and the semantics of each: [types.md](types.md). A violation is a compile error in the
 kernel.
+
+Use `@HostOnly` to omit a constructor or function from the live API while keeping it callable from
+host code. For a class with a `@HostOnly` primary constructor, plugins can use instances returned by
+an `@RDMA` function or exposed through a companion property.
+
+Use `@Bridge` on a host service interface to generate that class. `@Bridge interface Logger`
+produces `LoggerBridge`, which delegates to a host implementation, keeps the constructor
+host-only, and publishes the bound instance as `LoggerBridge.current`. Live code reads the
+service with `LoggerBridge.takeOrNull()`. `LoggerBridge.isBridged()` is true when
+`LoggerBridge.current` is set. The host constructs the bridge and assigns
+`LoggerBridge.current` before live code runs.
 
 Not supported: overloaded functions and methods, secondary constructors, extension
 functions, generics other than `List`/`Map`. See [limitations.md](limitations.md).

@@ -57,6 +57,7 @@ object RdmaRemovalPolicy {
             if (it.isMutable) add("setter for ${it.name}")
         }
         statics.forEach { add("companion getter for ${it.name}") }
+        staticMethods.forEach { add("companion method ${it.name}") }
     }
 
     /**

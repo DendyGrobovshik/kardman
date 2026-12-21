@@ -15,6 +15,7 @@
  */
 package io.github.dendygrobovshik.kardman.kernel
 
+import io.github.dendygrobovshik.kardman.types.ConstructorInfo
 import io.github.dendygrobovshik.kardman.types.MethodInfo
 import io.github.dendygrobovshik.kardman.types.ParameterInfo
 import io.github.dendygrobovshik.kardman.types.PropertyInfo
@@ -54,7 +55,7 @@ class CAbiCppGeneratorTest {
     fun `two packages with the same names keep separate proxies functions and widgets`() {
         val packages = listOf("sample.left", "sample.right")
         val classes = packages.map { pkg ->
-            RdmaClassInfo(pkg, "Item", "$pkg.Item", emptyList(), emptyList(), emptyList())
+            RdmaClassInfo(pkg, "Item", "$pkg.Item", listOf(ConstructorInfo(emptyList())), emptyList(), emptyList())
         }
         val functions = packages.map { pkg ->
             RdmaFunctionInfo("greet", "$pkg.greet", "$pkg.ApiKt", false, emptyList(), RdmaTypeRef(RdmaType.UnitType))
