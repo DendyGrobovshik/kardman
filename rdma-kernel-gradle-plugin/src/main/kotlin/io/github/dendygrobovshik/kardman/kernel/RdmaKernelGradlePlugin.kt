@@ -281,10 +281,15 @@ class RdmaKernelGradlePlugin : KotlinCompilerPluginSupportPlugin {
         generateServiceBridges(target)
     }
 
-    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
-        kotlinCompilation.platformType == KotlinPlatformType.jvm ||
+    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean {
+        // Test compilations share `build/generated/rdma` with main. Running the plugin
+        // there overwrites `rdma_api.json` with an empty API and replaces the platform
+        // kernel manifest with test declarations, which then breaks plugin compilation.
+        if (kotlinCompilation.name != KotlinCompilation.MAIN_COMPILATION_NAME) return false
+        return kotlinCompilation.platformType == KotlinPlatformType.jvm ||
             kotlinCompilation.platformType == KotlinPlatformType.androidJvm ||
             kotlinCompilation.platformType == KotlinPlatformType.native
+    }
 
     override fun getCompilerPluginId(): String = "rdma-kernel-compiler-plugin"
 

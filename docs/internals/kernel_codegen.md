@@ -16,8 +16,10 @@ limitations under the License.
 # Kernel code generation
 
 The kernel compiler plugin (`:rdma-kernel-compiler-plugin`, an `IrGenerationExtension`)
-runs on every kernel module compilation. It turns the module's `@RDMA` declarations into
+runs on every kernel module main compilation. It turns the module's `@RDMA` declarations into
 the bridge for its platform, the API description for plugins, and the input of a release.
+Test compilations are skipped so they cannot overwrite `rdma_api.json` or
+`kernel_manifest_<platform>.json` in the shared `build/generated/rdma` directory.
 The plugin side is [plugin_codegen.md](plugin_codegen.md).
 
 ## Steps
